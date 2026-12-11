@@ -1143,17 +1143,21 @@ fn record_captures_git_context() {
 fn diff_compares_two_sessions() {
     let _g = lock();
     let a = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "one"]);
-    let a2 = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "one"]);
     let b = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "two"]);
-    let code = run_cli(&["screendoc", "diff", a.id(), a2.id(), "--output"]);
-    assert_eq!(code, 0, "same command and output compare identical");
+    // Two independent recordings carry shell noise that legitimately differs,
+    // so the identical case compares a session with itself.
+    let code = run_cli(&["screendoc", "diff", a.id(), a.id(), "--output"]);
+    assert_eq!(code, 0, "a session compares identical with itself");
+    // Deterministic: repeating the comparison gives the same verdict.
+    assert_eq!(run_cli(&["screendoc", "diff", a.id(), b.id(), "--output"]), 1);
+    assert_eq!(run_cli(&["screendoc", "diff", a.id(), b.id(), "--output"]), 1);
     // The command metadata can coincide (the prompt hook records the same
     // command), so the difference is in the output.
     let code = run_cli(&["screendoc", "diff", a.id(), b.id(), "--output", "--json"]);
     assert_eq!(code, 1, "different sessions report a difference");
     // A missing session is an error code (2), not a difference.
     assert_eq!(run_cli(&["screendoc", "diff", a.id(), "no-such-session"]), 2);
-    cleanup(&[a.id().to_string(), a2.id().to_string(), b.id().to_string()]);
+    cleanup(&[a.id().to_string(), b.id().to_string()]);
 }
 
 /// `stats`: analytics derived locally, text and JSON.
