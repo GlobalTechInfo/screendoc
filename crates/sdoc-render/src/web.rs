@@ -20,14 +20,16 @@ const INDEX_HTML: &str = include_str!("../static/player.html");
 
 /// Produce a self-contained player HTML for `session` in `out_dir`.
 pub fn render_web(session: &Session, out_dir: &Path) -> Result<PathBuf> {
-    let meta = session.read_meta().context("read session metadata")?;
-    let events = session.read_events().context("read session events")?;
-    let cast_text = std::fs::read_to_string(session.cast_path()).context("read session cast")?;
+    let view = crate::export::SessionView::load(session)?;
+    render_web_view(&view, out_dir)
+}
 
+/// Produce a self-contained player HTML from an already-loaded view.
+pub fn render_web_view(view: &crate::export::SessionView, out_dir: &Path) -> Result<PathBuf> {
     let payload = serde_json::json!({
-        "castText": cast_text,
-        "events": serde_json::to_value(&events).context("serialize events")?,
-        "meta": serde_json::to_value(&meta).context("serialize meta")?,
+        "castText": view.cast_text,
+        "events": serde_json::to_value(&view.events).context("serialize events")?,
+        "meta": serde_json::to_value(&view.meta).context("serialize meta")?,
     });
     // The payload is inlined into a <script> block; a literal `<` could end
     // the block early if a cast payload contains `</script>` — JSON has no
@@ -36,7 +38,7 @@ pub fn render_web(session: &Session, out_dir: &Path) -> Result<PathBuf> {
     let payload_js = payload.to_string().replace('<', "\\u003c");
 
     let html = build_standalone(&payload_js);
-    let path = out_dir.join(format!("{}.html", session.id()));
+    let path = out_dir.join(format!("{}.html", view.session.id()));
     std::fs::write(&path, html)?;
     Ok(path)
 }
@@ -95,6 +97,35 @@ mod tests {
         // Round-trips through JSON parsing.
         let back: serde_json::Value = serde_json::from_str(&js).expect("valid JSON");
         assert_eq!(back, payload);
+    }
+
+    /// SDOC-020 guard: the player keeps its timeline, keyboard/ARIA
+    /// support, mark bucketing, virtualized list, responsive layout and
+    /// reduced-motion handling, plus the embed marker the exporters use.
+    #[test]
+    fn player_template_keeps_timeline_and_accessibility() {
+        for needle in [
+            "<!--SCREENDOC:EMBED-->",
+            "id=\"timeline\"",
+            "role=\"slider\"",
+            "aria-valuenow",
+            "aria-valuetext",
+            "tabindex=\"0\"",
+            "prefers-reduced-motion",
+            "MAX_MARKS",
+            "MAX_RESULTS",
+            "id=\"search\"",
+            "aria-live",
+            "copyButton",
+            "aria-pressed",
+            "screenReaderMode",
+            "aria-describedby",
+            "chapter.cursor",
+            "list-sizer",
+            "@media (max-width: 720px)",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "player.html lost {needle}");
+        }
     }
 
     #[test]

@@ -1,0 +1,12 @@
+# GitLab CI equivalent: record steps with screendoc, keep the report.
+# No API key is needed; screendoc runs on the runner itself.
+recorded-workflow:
+  image: rust:latest
+  script:
+    - cargo install --path . --locked
+    - examples/ci/ci-record.sh --out artifacts --html "build=cargo build --workspace" "tests=cargo test --workspace"
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - artifacts/

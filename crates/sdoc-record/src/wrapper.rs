@@ -33,6 +33,11 @@ pub struct WrapperSummary {
     pub session: Session,
     /// Number of command markers captured.
     pub commands: usize,
+    /// Whether the recording was interrupted by a signal (Ctrl-C, SIGTERM,
+    /// hangup) rather than the command finishing.
+    pub interrupted: bool,
+    /// The recorded command's exit code (so scripts and CI see real failures).
+    pub exit_code: i32,
 }
 
 /// Run a command and capture a full cast.
@@ -63,6 +68,7 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
 
     let meta = Meta {
         id: new_session_id(),
+        lifecycle: None,
         started_unix_ms: now_unix_ms(),
         shell: Some(shell.into()),
         cwd: opts.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -72,6 +78,8 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
         duration_ms: None,
         title: if opts.encrypt { None } else { opts.command.first().cloned() },
         group: None,
+        event_schema: None,
+        git: sdoc_core::git::capture(opts.cwd.as_deref()),
     };
     let session =
         if opts.encrypt { Session::create_encrypted(&meta)? } else { Session::create(&meta)? };
@@ -127,6 +135,9 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
     let mut demuxer = MarkerReader::new();
     let mut commands = 0usize;
     let mut interrupted = false;
+    // Set when the disk cannot accept more data: the recording stops but the
+    // partial session is kept and marked interrupted.
+    let mut storage_error: Option<anyhow::Error> = None;
 
     let mut reader = master.try_clone_reader().context("failed to clone pty reader")?;
     let mut buf = [0u8; 8192];
@@ -144,14 +155,27 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
                 let now_ms = t0.elapsed().as_millis() as u64;
                 let (clean, markers) = demuxer.feed(&buf[..n]);
                 let clean_str = String::from_utf8_lossy(&clean);
-                cast.output(now_ms, &clean_str)?;
-                for m in markers {
-                    for ev in m.to_events(now_ms) {
-                        if matches!(ev, Event::Command { .. }) {
-                            commands += 1;
+                if let Err(e) = cast
+                    .output(now_ms, &clean_str)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| -> anyhow::Result<()> {
+                        for m in markers {
+                            for ev in m.to_events(now_ms) {
+                                if matches!(ev, Event::Command { .. }) {
+                                    commands += 1;
+                                }
+                                session.append_event(&ev)?;
+                            }
                         }
-                        session.append_event(&ev)?;
+                        Ok(())
+                    })
+                {
+                    if sdoc_core::is_storage_full(e.as_ref()) {
+                        storage_error = Some(e);
+                        let _ = child.kill();
+                        break;
                     }
+                    return Err(e);
                 }
             }
         }
@@ -165,22 +189,41 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
     };
     let end_ms = t0.elapsed().as_millis() as u64;
     let code = exit_status.exit_code() as i32;
-    let reason = if interrupted {
-        "interrupted (Ctrl-C)".to_string()
+    let reason = if storage_error.is_some() {
+        "interrupted (storage full)".to_string()
+    } else if interrupted {
+        "interrupted (signal)".to_string()
     } else {
         match exit_status.signal() {
             Some(sig) => format!("killed by {sig}"),
             None => format!("exit {code}"),
         }
     };
-    session.append_event(&Event::SessionEnd { at_ms: end_ms, reason })?;
-
     let mut finalized = meta;
     finalized.duration_ms = Some(end_ms);
-    session.save_meta(&finalized)?;
-    cast.finish()?;
 
-    Ok(WrapperSummary { session, commands })
+    if let Some(e) = storage_error {
+        // Best effort: the disk is full, so even metadata writes may fail.
+        // Keep whatever is on disk and never claim a clean finish.
+        let _ = session.append_event(&Event::SessionEnd { at_ms: end_ms, reason });
+        finalized.lifecycle = Some(sdoc_core::Lifecycle::Interrupted);
+        let _ = session.save_meta(&finalized);
+        let _ = cast.finish();
+        let id = session.id().to_string();
+        return Err(e.context(format!(
+            "storage full while recording; the partial session {id} is kept. \
+             Free disk space, then run `screendoc recover {id}`"
+        )));
+    }
+
+    session.append_event(&Event::SessionEnd { at_ms: end_ms, reason })?;
+    let guard = session.begin_finalize()?;
+    session.save_meta(&finalized)?;
+    session.seal()?;
+    cast.finish()?;
+    guard.commit()?;
+
+    Ok(WrapperSummary { session, commands, interrupted, exit_code: code })
 }
 
 /// Windows: record a command through the native shell's stdout/stderr
@@ -199,6 +242,7 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
 
     let meta = Meta {
         id: new_session_id(),
+        lifecycle: None,
         started_unix_ms: now_unix_ms(),
         shell: Some(shell.into()),
         cwd: opts.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -208,6 +252,8 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
         duration_ms: None,
         title: if opts.encrypt { None } else { opts.command.first().cloned() },
         group: None,
+        event_schema: None,
+        git: sdoc_core::git::capture(opts.cwd.as_deref()),
     };
     let session =
         if opts.encrypt { Session::create_encrypted(&meta)? } else { Session::create(&meta)? };
@@ -271,6 +317,7 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
     drop(tx);
 
     let mut interrupted = false;
+    let mut storage_error: Option<anyhow::Error> = None;
     for chunk in rx {
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
             interrupted = true;
@@ -280,14 +327,26 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
         let now_ms = t0.elapsed().as_millis() as u64;
         let (clean, markers) = demuxer.feed(&chunk);
         let clean_str = String::from_utf8_lossy(&clean);
-        cast.output(now_ms, &clean_str)?;
-        for m in markers {
-            for ev in m.to_events(now_ms) {
-                if matches!(ev, Event::Command { .. }) {
-                    commands += 1;
+        let written = cast.output(now_ms, &clean_str).map_err(anyhow::Error::from).and_then(
+            |()| -> anyhow::Result<()> {
+                for m in markers {
+                    for ev in m.to_events(now_ms) {
+                        if matches!(ev, Event::Command { .. }) {
+                            commands += 1;
+                        }
+                        session.append_event(&ev)?;
+                    }
                 }
-                session.append_event(&ev)?;
+                Ok(())
+            },
+        );
+        if let Err(e) = written {
+            if sdoc_core::is_storage_full(e.as_ref()) {
+                storage_error = Some(e);
+                let _ = child.kill();
+                break;
             }
+            return Err(e);
         }
     }
 
@@ -314,16 +373,36 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
         }
     }
 
-    let reason =
-        if interrupted { "interrupted (Ctrl-C)".to_string() } else { format!("exit {code}") };
-    session.append_event(&Event::SessionEnd { at_ms: end_ms, reason })?;
-
+    let reason = if storage_error.is_some() {
+        "interrupted (storage full)".to_string()
+    } else if interrupted {
+        "interrupted (signal)".to_string()
+    } else {
+        format!("exit {code}")
+    };
     let mut finalized = meta;
     finalized.duration_ms = Some(end_ms);
-    session.save_meta(&finalized)?;
-    cast.finish()?;
 
-    Ok(WrapperSummary { session, commands })
+    if let Some(e) = storage_error {
+        let _ = session.append_event(&Event::SessionEnd { at_ms: end_ms, reason });
+        finalized.lifecycle = Some(sdoc_core::Lifecycle::Interrupted);
+        let _ = session.save_meta(&finalized);
+        let _ = cast.finish();
+        let id = session.id().to_string();
+        return Err(e.context(format!(
+            "storage full while recording; the partial session {id} is kept. \
+             Free disk space, then run `screendoc recover {id}`"
+        )));
+    }
+
+    session.append_event(&Event::SessionEnd { at_ms: end_ms, reason })?;
+    let guard = session.begin_finalize()?;
+    session.save_meta(&finalized)?;
+    session.seal()?;
+    cast.finish()?;
+    guard.commit()?;
+
+    Ok(WrapperSummary { session, commands, interrupted, exit_code: code })
 }
 
 /// Drain a pipe to end-of-stream, forwarding each chunk to the sender.

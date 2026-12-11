@@ -14,7 +14,7 @@ FFMPEG=0
 command -v ffmpeg >/dev/null && FFMPEG=1
 [ "$FFMPEG" = 1 ] || echo "note: ffmpeg not found — video examples still run, only stills/cast checked"
 
-for ex in 01-record-render 02-chapters-redact 03-web-serve 04-encrypt; do
+for ex in 01-record-render 02-chapters-redact 03-web-serve 04-encrypt 05-markdown-report 06-batch-export; do
   echo
   echo "== $ex =="
   "./examples/$ex.sh" "$BIN"

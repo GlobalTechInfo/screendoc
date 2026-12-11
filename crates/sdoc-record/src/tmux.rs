@@ -104,6 +104,7 @@ pub fn start(target: Option<&str>, encrypt: bool) -> Result<TmuxRecorder> {
 
     let meta = Meta {
         id: new_session_id(),
+        lifecycle: None,
         started_unix_ms: now_unix_ms(),
         shell: None,
         cwd: None,
@@ -113,6 +114,8 @@ pub fn start(target: Option<&str>, encrypt: bool) -> Result<TmuxRecorder> {
         duration_ms: None,
         title: Some(format!("tmux {resolved}")),
         group: None,
+        event_schema: None,
+        git: sdoc_core::git::capture(None),
     };
     let session = if encrypt { Session::create_encrypted(&meta)? } else { Session::create(&meta)? };
     session.set_active()?;
@@ -375,8 +378,11 @@ impl TmuxRecorder {
         let meta = self.session.read_meta()?;
         let mut finalized = meta;
         finalized.duration_ms = Some(end_ms);
+        let guard = self.session.begin_finalize()?;
         self.session.save_meta(&finalized)?;
+        self.session.seal()?;
         self.cast.finish()?;
+        guard.commit()?;
         Session::clear_active(self.session.id())?;
 
         Ok(TmuxSummary { session: self.session, commands })

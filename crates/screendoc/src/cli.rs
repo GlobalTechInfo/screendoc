@@ -4,6 +4,65 @@ use clap::{Parser, Subcommand};
 use clap_complete::Shell;
 
 /// screendoc — record your terminal and publish it.
+/// Exporter selection, shared by `render` and `export`.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct ExportArgs {
+    /// Produce a GIF.
+    #[arg(long)]
+    pub gif: bool,
+    /// Produce an MP4.
+    #[arg(long)]
+    pub mp4: bool,
+    /// Produce a WebM (VP9).
+    #[arg(long)]
+    pub webm: bool,
+    /// Produce an AV1 MP4.
+    #[arg(long)]
+    pub av1: bool,
+    /// Export an asciinema cast copy.
+    #[arg(long)]
+    pub cast: bool,
+    /// Produce a self-contained shareable web player (.html).
+    #[arg(long)]
+    pub web: bool,
+    /// Render one short video per chapter.
+    #[arg(long)]
+    pub chapters: bool,
+    /// With `--chapters`, skip the full-session video.
+    #[arg(long)]
+    pub no_full: bool,
+    /// Emit a PNG still at each chapter boundary and the final frame.
+    #[arg(long)]
+    pub frames: bool,
+    /// Export a Markdown documentation guide (+ manifest).
+    #[arg(long)]
+    pub md: bool,
+    /// With `--md`: sections to include, comma-separated
+    /// (`summary,commands,output,links,stills`; default all).
+    #[arg(long, value_name = "LIST")]
+    pub md_sections: Option<String>,
+    /// With `--md`: likely-secret handling (`mask` (default), `warn`,
+    /// `allow`).
+    #[arg(long, value_name = "POLICY")]
+    pub md_secrets: Option<String>,
+    /// Export structured JSON (metadata, events, cast).
+    #[arg(long)]
+    pub export_json: bool,
+    /// Override the video frame rate.
+    #[arg(long)]
+    pub fps: Option<u32>,
+    /// Override the GIF frame rate.
+    #[arg(long)]
+    pub gif_fps: Option<u32>,
+    /// Playback speed multiplier (1.0 = real time, 2.0 = 2× faster).
+    #[arg(long)]
+    pub speed: Option<f64>,
+    /// Idle-time limit in seconds (0 disables compression).
+    #[arg(long)]
+    pub idle_limit: Option<f64>,
+}
+
+/// Top-level command line.
 #[derive(Debug, Parser)]
 #[command(
     name = "screendoc",
@@ -104,50 +163,106 @@ pub enum Command {
         session: Option<String>,
     },
 
+    /// Show analytics for a session (commands, failures, idle, activity).
+    ///
+    /// Computed locally from the stored files; nothing leaves the machine.
+    Stats {
+        /// The session id.
+        id: String,
+        /// Print the documented JSON object.
+        #[arg(long)]
+        json: bool,
+        /// Activity interval (e.g. `10s`, `1m`); default 10s.
+        #[arg(long, value_name = "DURATION")]
+        interval: Option<String>,
+        /// Output gap above which time counts as idle (default `2s`).
+        #[arg(long, value_name = "DURATION")]
+        idle_threshold: Option<String>,
+    },
+
+    /// Add a named bookmark / annotation at a time in a session.
+    ///
+    /// Allowed during recording and after finalization (the annotation is
+    /// appended, never edited in place).
+    Bookmark {
+        /// The annotation text.
+        title: String,
+        /// Session id (default: active session).
+        #[arg(long)]
+        session: Option<String>,
+        /// Time in the session (`1:23` or a duration like `90s`); default now.
+        #[arg(long, value_name = "TIME")]
+        at: Option<String>,
+    },
+
     /// Render derived artifacts (GIF / MP4 / WebM / AV1 / cast / stills / web).
     Render {
         /// The session id.
         id: String,
-        /// Produce a GIF.
+        /// What to export (default: GIF + MP4 + cast).
+        #[command(flatten)]
+        export: ExportArgs,
+        /// List the available exporters and their capabilities, then exit.
         #[arg(long)]
-        gif: bool,
-        /// Produce an MP4.
-        #[arg(long)]
-        mp4: bool,
-        /// Produce a WebM (VP9).
-        #[arg(long)]
-        webm: bool,
-        /// Produce an AV1 MP4.
-        #[arg(long)]
-        av1: bool,
-        /// Export an asciinema cast copy.
-        #[arg(long)]
-        cast: bool,
-        /// Produce a self-contained shareable web player (.html).
-        #[arg(long)]
-        web: bool,
-        /// Render one short video per chapter.
-        #[arg(long)]
-        chapters: bool,
-        /// With `--chapters`, skip the full-session video.
-        #[arg(long)]
-        no_full: bool,
-        /// Emit a PNG still at each chapter boundary and the final frame.
-        #[arg(long)]
-        frames: bool,
-        /// Override the video frame rate.
-        #[arg(long)]
-        fps: Option<u32>,
-        /// Override the GIF frame rate.
-        #[arg(long)]
-        gif_fps: Option<u32>,
-        /// Playback speed multiplier (1.0 = real time, 2.0 = 2× faster).
-        #[arg(long)]
-        speed: Option<f64>,
-        /// Idle-time limit in seconds (0 disables compression).
-        #[arg(long)]
-        idle_limit: Option<f64>,
+        list_exporters: bool,
         /// Output directory.
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
+    },
+
+    /// Compare two sessions (commands, optionally normalized output).
+    ///
+    /// Exit codes: 0 = identical, 1 = differences, 2 = error.
+    Diff {
+        /// First session id.
+        a: String,
+        /// Second session id.
+        b: String,
+        /// Also compare normalized terminal output.
+        #[arg(long)]
+        output: bool,
+        /// Ignore volatile tokens (durations, sizes, hashes, uuids).
+        #[arg(long)]
+        ignore_volatile: bool,
+        /// Secret policy for the printed lines (`mask` (default), `warn`,
+        /// `allow`).
+        #[arg(long, value_name = "POLICY")]
+        secrets: Option<String>,
+        /// Print the documented JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Batch-export sessions (and optionally watch for new ones).
+    ///
+    /// Without ids and without --all, nothing is selected. Sessions that are
+    /// still being written are skipped unless --include-unfinished.
+    Export {
+        /// Session ids to export.
+        ids: Vec<String>,
+        /// What to export (default: GIF + MP4 + cast).
+        #[command(flatten)]
+        export: ExportArgs,
+        /// Export every session.
+        #[arg(long)]
+        all: bool,
+        /// Include sessions that were not cleanly finalized.
+        #[arg(long)]
+        include_unfinished: bool,
+        /// Per-session output directory template (`{id}`, `{date}`,
+        /// `{title}`, `{mode}`; default `{id}`), relative to --out.
+        #[arg(long, value_name = "TEMPLATE", default_value = "{id}")]
+        template: String,
+        /// Keep watching for new or changed finalized sessions.
+        #[arg(long)]
+        watch: bool,
+        /// Watch poll interval.
+        #[arg(long, value_name = "DURATION", default_value = "2s")]
+        watch_interval: String,
+        /// Machine-readable per-session summary.
+        #[arg(long)]
+        json: bool,
+        /// Output root directory.
         #[arg(long, default_value = ".")]
         out: PathBuf,
     },
@@ -297,6 +412,58 @@ pub enum Command {
     /// Check dependencies and the screendoc environment.
     Doctor {
         /// Print as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Preflight a session before sharing: scan for likely secrets
+    /// without modifying it.
+    ///
+    /// Exit codes: 0 = no findings, 1 = findings, 2 = scan error.
+    Inspect {
+        /// The session id.
+        id: String,
+        /// Skip the built-in secret detectors.
+        #[arg(long)]
+        no_secret: bool,
+        /// Extra rules file: one `regex` or `regex<TAB>replacement` per line.
+        #[arg(long, value_name = "FILE")]
+        rules: Option<PathBuf>,
+        /// Extra regular expression to scan for.
+        #[arg(long, value_name = "RE")]
+        pattern: Option<String>,
+        /// After reviewing, apply redaction with the same rules.
+        #[arg(long)]
+        apply: bool,
+        /// Skip the confirmation prompt (with --apply).
+        #[arg(long)]
+        yes: bool,
+        /// Print a machine-readable report (documented schema).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Validate a session's stored files against the documented schema.
+    ///
+    /// Exit codes: 0 = valid, 1 = issues found, 2 = the session cannot be read.
+    Validate {
+        /// The session id.
+        id: String,
+        /// Print a machine-readable report.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect or repair sessions left in a non-finalized state.
+    ///
+    /// Without an id, lists the sessions that need recovery.
+    Recover {
+        /// The session id (omit to list sessions needing recovery).
+        id: Option<String>,
+        /// Report what would be done without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print a machine-readable report.
         #[arg(long)]
         json: bool,
     },

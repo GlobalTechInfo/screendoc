@@ -8,29 +8,100 @@
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
+  html, body { height: 100%; }
   body {
     margin: 0; font-family: ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
-    background: #0d1117; color: #e5e4e1; display: flex; min-height: 100vh;
+    background: #0d1117; color: #e5e4e1; display: flex; height: 100vh; overflow: hidden;
   }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
+  /* Sidebar: chapter/command list (virtualized) */
   #sidebar {
-    width: 260px; background: #161b22; border-right: 1px solid #30363d;
-    display: flex; flex-direction: column; flex-shrink: 0;
+    width: 280px; background: #161b22; border-right: 1px solid #30363d;
+    display: flex; flex-direction: column; flex-shrink: 0; min-height: 0;
   }
   #sidebar header { padding: 12px 14px; border-bottom: 1px solid #30363d; }
   #sidebar h1 { font-size: 14px; margin: 0 0 4px; letter-spacing: .04em; }
   #sidebar .meta { font-size: 11px; color: #8b949e; line-height: 1.5; }
-  #chapters { overflow: auto; flex: 1; padding: 8px 0; }
+  #chapters, #results { position: relative; overflow-y: auto; flex: 1; min-height: 0; }
+  .searchbar { display: flex; gap: 6px; align-items: center; padding: 8px 10px; border-bottom: 1px solid #30363d; }
+  .searchbar input {
+    flex: 1; min-width: 0; background: #0d1117; color: #e5e4e1; border: 1px solid #30363d;
+    border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 12px;
+  }
+  .searchbar input:focus-visible { outline: 2px solid #f0883e; outline-offset: 1px; }
+  .searchbar button {
+    background: #21262d; color: #e5e4e1; border: 1px solid #30363d; border-radius: 6px;
+    padding: 3px 8px; font: inherit; cursor: pointer;
+  }
+  #search-count { color: #8b949e; font-size: 11px; min-width: 42px; text-align: right; font-variant-numeric: tabular-nums; }
+  .result {
+    padding: 6px 12px; font-size: 12px; cursor: pointer; color: #8b949e;
+    border-left: 3px solid transparent; line-height: 1.4;
+  }
+  .result:hover { background: #1c2128; }
+  .result.active { border-left-color: #f0883e; background: #1c2128; color: #e5e4e1; }
+  .result .kind { color: #58a6ff; font-size: 10px; text-transform: uppercase; margin-right: 6px; }
+  .result .kind.command { color: #57a64a; }
+  .result .ts { color: #8b949e; font-size: 10px; margin-left: 6px; }
+  .result mark { background: #9e6a03; color: #fff; border-radius: 2px; padding: 0 1px; }
+  .result .ctx { white-space: pre-wrap; word-break: break-all; }
+  .chapter .copy {
+    background: none; border: 0; color: #8b949e; cursor: pointer; font: inherit;
+    padding: 0 2px; border-radius: 3px;
+  }
+  .chapter .copy:hover, .chapter .copy.copied { color: #f0883e; }
+  .list-sizer { position: relative; }
   .chapter {
-    padding: 6px 14px; font-size: 12px; cursor: pointer; color: #8b949e;
-    border-left: 3px solid transparent; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    position: absolute; left: 0; right: 0; height: 28px; display: flex;
+    align-items: center; gap: 8px; padding: 0 12px; font-size: 12px;
+    cursor: pointer; color: #8b949e; border-left: 3px solid transparent;
+    white-space: nowrap; overflow: hidden;
   }
   .chapter:hover { background: #1c2128; color: #e5e4e1; }
   .chapter.active { border-left-color: #f0883e; color: #e5e4e1; background: #1c2128; }
-  .chapter .rc { float: right; color: #57a64a; font-size: 11px; }
+  .chapter .t { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .chapter .ts { color: #8b949e; font-size: 11px; font-variant-numeric: tabular-nums; }
+  .chapter .rc { color: #57a64a; font-size: 11px; min-width: 26px; text-align: right; }
   .chapter.fail .rc { color: #f85149; }
-  #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .chapter.cmd .t { color: #7d8590; font-style: italic; }
+  .chapter.bookmark .t { color: #d29922; }
+  #main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   #terminal { flex: 1; padding: 10px 14px; min-height: 0; }
   #terminal .terminal { height: 100%; }
+  /* Timeline */
+  #timeline {
+    position: relative; height: 34px; margin: 0 14px 8px; background: #161b22;
+    border: 1px solid #30363d; border-radius: 6px; cursor: pointer;
+    overflow: hidden; flex-shrink: 0;
+  }
+  :focus-visible { outline: 2px solid #f0883e; outline-offset: 2px; }
+  #timeline:focus-visible { outline: 2px solid #f0883e; outline-offset: 2px; }
+  .chapter.cursor { border-left-color: #58a6ff; background: #1c2128; color: #e5e4e1; }
+  #tl-marks { position: absolute; inset: 0; }
+  .mark {
+    position: absolute; bottom: 0; width: 2px; height: 9px; background: #58a6ff;
+    transform: translateX(-1px); border-radius: 1px 1px 0 0;
+  }
+  .mark:hover { opacity: .7; }
+  .mark.cmd { background: #3d444d; height: 5px; }
+  .mark.active { background: #f0883e; height: 13px; }
+  /* Failures differ in shape, not only color (a dot + taller mark). */
+  .mark.bookmark {
+    background: #d29922; height: 12px; width: 6px; transform: translateX(-3px);
+    clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%);
+  }
+  .mark.fail { background: #f85149; height: 16px; width: 3px; border-radius: 2px 2px 0 0; }
+  .mark.fail::before {
+    content: ""; position: absolute; top: -4px; left: -1px; width: 5px; height: 5px;
+    border-radius: 50%; background: #f85149;
+  }
+  #playhead {
+    position: absolute; top: 0; bottom: 0; width: 2px; background: #f0883e;
+    pointer-events: none; transform: translateX(-1px);
+  }
   #controls {
     display: flex; gap: 10px; align-items: center; padding: 10px 14px;
     background: #161b22; border-top: 1px solid #30363d; font-size: 12px;
@@ -41,9 +112,19 @@
   }
   #controls button:hover { background: #2d333b; }
   #controls select { background: #21262d; color: #e5e4e1; border: 1px solid #30363d; border-radius: 6px; padding: 4px 8px; }
-  #progress { flex: 1; height: 4px; background: #30363d; border-radius: 2px; overflow: hidden; }
-  #progress div { height: 100%; width: 0; background: #f0883e; }
-  #time { color: #8b949e; font-variant-numeric: tabular-nums; min-width: 110px; text-align: right; }
+  #time { color: #8b949e; font-variant-numeric: tabular-nums; }
+  #controls .hint { color: #8b949e; font-size: 11px; }
+  /* Narrow screens: the session list goes on top, controls wrap. */
+  @media (max-width: 720px) {
+    body { flex-direction: column; }
+    #sidebar { width: 100%; max-height: 30vh; border-right: 0; border-bottom: 1px solid #30363d; }
+    #controls { flex-wrap: wrap; }
+    #controls .hint { display: none; }
+  }
+  /* Respect the user's reduced-motion preference. */
+  @media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  }
 </style>
 </head>
 <body>
@@ -52,14 +133,38 @@
     <h1>SCREENDOC</h1>
     <div class="meta" id="meta">loading…</div>
   </header>
-  <div id="chapters"></div>
+  <div class="searchbar">
+    <input id="search" type="search" placeholder="search output and commands…"
+           aria-label="Search the recording" autocomplete="off" spellcheck="false">
+    <span id="search-count" aria-live="polite"></span>
+    <button id="search-prev" type="button" aria-label="Previous match" title="Previous match (shift+enter)">‹</button>
+    <button id="search-next" type="button" aria-label="Next match" title="Next match (enter)">›</button>
+  </div>
+  <div id="chapters" role="list" aria-label="Chapters and commands"
+       tabindex="0" aria-describedby="list-hint"></div>
+  <p id="list-hint" class="sr-only">
+    Chapters and commands. Up and down arrows move, Enter jumps to the item.
+  </p>
+  <div id="results" role="list" aria-label="Search results" hidden></div>
 </div>
 <div id="main">
-  <div id="terminal"><div class="terminal"></div></div>
+  <div id="terminal" aria-label="Terminal output"><div class="terminal"></div></div>
+  <div id="timeline" role="slider" tabindex="0" aria-label="Timeline"
+       aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="0:00"
+       aria-describedby="tl-hint">
+    <div id="tl-marks" aria-hidden="true"></div>
+    <div id="playhead"></div>
+  </div>
+  <p id="tl-hint" class="sr-only">
+    Timeline. Left and right arrows seek five seconds, shift plus arrows jump
+    between chapters, Page Up and Page Down seek thirty seconds, Home and End
+    go to the start and end.
+  </p>
+  <div id="announce" class="sr-only" aria-live="polite"></div>
   <div id="controls">
     <button id="play">▶ play</button>
-    <button id="restart">⟲</button>
-    <select id="speed">
+    <button id="restart">⟲ restart</button>
+    <select id="speed" aria-label="Playback speed">
       <option value="0.5">0.5×</option>
       <option value="1" selected>1×</option>
       <option value="2">2×</option>
@@ -67,9 +172,10 @@
       <option value="8">8×</option>
     </select>
     <a id="dl" href="/cast" download style="color:#8b949e;text-decoration:none">⬇ .cast</a>
-    <div id="progress" title="click to seek"><div></div></div>
+    <button id="a11y" type="button" aria-pressed="false"
+            title="Screen-reader mode for the terminal">a11y</button>
     <div id="time">0:00 / 0:00</div>
-    <span style="color:#57606a;font-size:11px">space ⏯ · ←/→ chapters</span>
+    <span class="hint">space ⏯ · ←/→ chapters · / search</span>
   </div>
 </div>
 <script src="/xterm.js"></script>
@@ -101,16 +207,34 @@
   const FitCtor = unwrapCtor(window.FitAddon || window.TerminalFitAddon);
   const fit = FitCtor ? new FitCtor() : null;
 
+  const reduceMotion =
+    !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+  const timeline = document.getElementById("timeline");
+  const tlMarks = document.getElementById("tl-marks");
+  const playhead = document.getElementById("playhead");
+  const timeEl = document.getElementById("time");
+  const playBtn = document.getElementById("play");
+  const listBox = document.getElementById("chapters");
+  const resultsBox = document.getElementById("results");
+  const searchEl = document.getElementById("search");
+  const searchCount = document.getElementById("search-count");
+
   let cast = [];          // [ [t, type, data], ... ]
   let header = null;
   let events = [];        // screendoc events.jsonl (array form)
-  let chapters = [];      // {tMs, title, seq?, exitCode?, fail?}
+  let items = [];         // {tMs, title, kind, seq?, exitCode?, fail?}
   let head = 0;           // index into cast of next event to write
   let curMs = 0;
   let playing = false;
   let speed = 1;
   let lastFrame = 0;
   let durationMs = 0;
+  let activeIndex = -1;
+  let searchIndex = [];   // [{tMs, kind, text, fail?}]
+  let results = [];       // [{tMs, kind, html-safe context parts, fail}]
+  let resultIdx = -1;
+  let resultsTruncated = false;
 
   function cols() { return header && header.terminal_width ? header.terminal_width : 120; }
   function rows() { return header && header.terminal_height ? header.terminal_height : 30; }
@@ -142,11 +266,55 @@
     return m + ":" + String(s % 60).padStart(2, "0");
   }
 
-  function setChapter(tMs) {
-    let active = null;
-    for (const c of chapters) if (c.tMs <= tMs) active = c;
-    document.querySelectorAll(".chapter").forEach((n, i) =>
-      n.classList.toggle("active", chapters[i] === active));
+  function itemLabel(it) {
+    return it.title || (it.seq ? "command #" + it.seq : "marker");
+  }
+
+  // Largest item index at or before t (binary search; the list is sorted).
+  function indexAt(t) {
+    let lo = 0, hi = items.length - 1, ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (items[mid].tMs <= t) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return ans;
+  }
+
+  function announce(msg) {
+    const live = document.getElementById("announce");
+    if (live) live.textContent = msg;
+  }
+
+  function seek(tMs, opts) {
+    const t = Math.max(0, Math.min(durationMs, tMs));
+    head = 0; curMs = t; term.reset();
+    writeUntil(Math.max(0, t - 50));
+    writeUntil(t + 1);
+    updateUi(true);
+    if (opts && opts.scroll) scrollActiveIntoView();
+    const idx = indexAt(t);
+    announce(
+      fmt(t) + (idx >= 0 ? ", " + itemLabel(items[idx]) + (items[idx].fail ? ", failed" : "") : "")
+    );
+  }
+
+  function updateUi(force) {
+    const pct = durationMs ? (curMs / durationMs) * 100 : 0;
+    playhead.style.left = pct + "%";
+    const label = fmt(curMs) + " / " + fmt(durationMs);
+    if (force || timeEl.textContent !== label) timeEl.textContent = label;
+    const idx = indexAt(curMs);
+    if (idx !== activeIndex || force) {
+      activeIndex = idx;
+      markActive();
+      listActive();
+      timeline.setAttribute("aria-valuenow", String(Math.round(curMs)));
+      timeline.setAttribute(
+        "aria-valuetext",
+        fmt(curMs) +
+          (idx >= 0 ? ", " + itemLabel(items[idx]) + (items[idx].fail ? ", failed" : "") : "")
+      );
+    }
   }
 
   function tick(ts) {
@@ -164,53 +332,469 @@
     requestAnimationFrame(tick);
   }
 
-  function updateUi() {
-    document.querySelector("#progress div").style.width =
-      (durationMs ? (curMs / durationMs) * 100 : 0) + "%";
-    document.getElementById("time").textContent = fmt(curMs) + " / " + fmt(durationMs);
-    setChapter(curMs);
-  }
-
-  const playBtn = document.getElementById("play");
   playBtn.addEventListener("click", () => {
     playing = !playing;
     playBtn.textContent = playing ? "❚❚ pause" : "▶ play";
-    if (curMs >= durationMs) { head = 0; curMs = 0; term.reset(); }
   });
   document.getElementById("restart").addEventListener("click", () => {
-    head = 0; curMs = 0; term.reset(); writeUntil(0); updateUi();
+    playing = false; playBtn.textContent = "▶ play";
+    seek(0);
   });
   document.getElementById("speed").addEventListener("change", (e) => {
     speed = parseFloat(e.target.value);
   });
 
-  function buildChapters() {
-    const box = document.getElementById("chapters");
-    box.textContent = "";
-    for (const c of chapters) {
+  // Opt-in screen-reader mode: xterm exposes the buffer as a live region.
+  const a11yBtn = document.getElementById("a11y");
+  a11yBtn.addEventListener("click", () => {
+    const on = a11yBtn.getAttribute("aria-pressed") !== "true";
+    a11yBtn.setAttribute("aria-pressed", String(on));
+    term.options.screenReaderMode = on;
+    announce(on ? "Screen-reader mode on" : "Screen-reader mode off");
+  });
+
+  // ---- timeline -------------------------------------------------------
+
+  // A long session can have thousands of marks; past this many, marks are
+  // bucketed by position so the DOM stays small (failures win a bucket).
+  const MAX_MARKS = 240;
+
+  function rank(it) { return it.fail ? 3 : it.kind === "chapter" ? 2 : 1; }
+
+  function bucketMarks(list, total) {
+    const buckets = new Array(MAX_MARKS).fill(null);
+    for (const it of list) {
+      const b = Math.min(MAX_MARKS - 1, Math.floor((it.tMs / total) * MAX_MARKS));
+      const cur = buckets[b];
+      if (!cur || rank(it) > rank(cur)) buckets[b] = it;
+    }
+    return buckets.filter(Boolean);
+  }
+
+  function buildTimeline() {
+    tlMarks.textContent = "";
+    const total = durationMs || 1;
+    const marks = items.length > MAX_MARKS ? bucketMarks(items, total) : items;
+    const frag = document.createDocumentFragment();
+    for (const it of marks) {
       const d = document.createElement("div");
-      d.className = "chapter" + (c.fail ? " fail" : "");
-      d.textContent = c.title || ("command #" + (c.seq || "?"));
+      d.className =
+        "mark" + (it.fail ? " fail" : "") + (it.kind === "command" ? " cmd" : "") +
+        (it.kind === "bookmark" ? " bookmark" : "");
+      d.style.left = (it.tMs / total) * 100 + "%";
+      d.dataset.t = String(it.tMs);
+      d.title = fmt(it.tMs) + " · " + itemLabel(it);
+      frag.appendChild(d);
+    }
+    tlMarks.appendChild(frag);
+    timeline.setAttribute("aria-valuemax", String(Math.round(durationMs)));
+  }
+
+  function markActive() {
+    let best = null, bestT = -1;
+    for (const n of tlMarks.children) {
+      n.classList.remove("active");
+      const t = +n.dataset.t;
+      if (t <= curMs && t > bestT) { bestT = t; best = n; }
+    }
+    if (best) best.classList.add("active");
+  }
+
+  function seekFromPointer(e) {
+    const mark = e.target.closest && e.target.closest("[data-t]");
+    if (mark) { seek(+mark.dataset.t, { scroll: true }); return; }
+    const r = timeline.getBoundingClientRect();
+    if (!r.width) return;
+    seek(((e.clientX - r.left) / r.width) * durationMs);
+  }
+  timeline.addEventListener("click", seekFromPointer);
+
+  function jumpItem(dir) {
+    let i = activeIndex;
+    if (dir > 0) {
+      i = i < 0 ? 0 : i + 1;
+    } else {
+      // From mid-item, go to this item's start; otherwise the previous one.
+      if (i >= 0 && curMs > items[i].tMs + 250) {
+        // stay on i
+      } else {
+        i -= 1;
+      }
+    }
+    if (i >= 0 && i < items.length) seek(items[i].tMs, { scroll: true });
+  }
+
+  timeline.addEventListener("keydown", (e) => {
+    let handled = true;
+    switch (e.key) {
+      case "ArrowLeft": e.shiftKey ? jumpItem(-1) : seek(curMs - 5000); break;
+      case "ArrowRight": e.shiftKey ? jumpItem(1) : seek(curMs + 5000); break;
+      case "PageUp": seek(curMs - 30000); break;
+      case "PageDown": seek(curMs + 30000); break;
+      case "Home": seek(0); break;
+      case "End": seek(durationMs); break;
+      default: handled = false;
+    }
+    if (handled) { e.preventDefault(); e.stopPropagation(); }
+  });
+
+  // ---- virtualized chapter/command list -------------------------------
+
+  const ROW_H = 28;
+  let sizer = null;
+  let renderedStart = -1, renderedEnd = -1;
+
+  function buildList() {
+    listBox.textContent = "";
+    sizer = document.createElement("div");
+    sizer.className = "list-sizer";
+    sizer.style.height = items.length * ROW_H + "px";
+    listBox.appendChild(sizer);
+    renderedStart = renderedEnd = -1;
+    renderWindow(true);
+  }
+
+  function renderWindow(force) {
+    if (!sizer) return;
+    const first = Math.max(0, Math.floor(listBox.scrollTop / ROW_H) - 8);
+    const last = Math.min(
+      items.length,
+      Math.ceil((listBox.scrollTop + listBox.clientHeight) / ROW_H) + 8
+    );
+    if (!force && first === renderedStart && last === renderedEnd) return;
+    renderedStart = first; renderedEnd = last;
+    while (sizer.firstChild) sizer.removeChild(sizer.firstChild);
+    const frag = document.createDocumentFragment();
+    for (let i = first; i < last; i++) {
+      const it = items[i];
+      const d = document.createElement("div");
+      d.className =
+        "chapter" + (it.fail ? " fail" : "") + (it.kind === "command" ? " cmd" : "") +
+        (it.kind === "bookmark" ? " bookmark" : "") +
+        (i === activeIndex ? " active" : "") + (i === listCursor ? " cursor" : "");
+      d.style.top = i * ROW_H + "px";
+      d.dataset.i = String(i);
+      d.setAttribute("role", "listitem");
+      const t = document.createElement("span");
+      t.className = "t";
+      // Recorded prompt text is shown as a command ($), a manual chapter as
+      // a marker (◆); terminal output never appears in this list.
+      t.textContent =
+        (it.seq != null ? "$ " : it.kind === "bookmark" ? "⚑ " : "◆ ") + itemLabel(it);
       const rc = document.createElement("span");
       rc.className = "rc";
-      rc.textContent = c.exitCode != null ? "✓ " + c.exitCode : "";
-      d.appendChild(rc);
-      d.addEventListener("click", () => {
-        // Seek: rewind cast to just before the chapter, then fast-forward.
-        head = 0; curMs = c.tMs; term.reset(); writeUntil(c.tMs - 50);
-        writeUntil(c.tMs + 1); updateUi();
-      });
-      box.appendChild(d);
+      rc.textContent = it.exitCode != null ? (it.exitCode === 0 ? "✓" : "✗ " + it.exitCode) : "";
+      const ts = document.createElement("span");
+      ts.className = "ts";
+      ts.textContent = fmt(it.tMs);
+      d.append(t, rc, ts);
+      if (it.seq != null) d.appendChild(copyButton(it.title));
+      frag.appendChild(d);
+    }
+    sizer.appendChild(frag);
+  }
+
+  let listCursor = -1;
+
+  function ensureCursorVisible() {
+    if (listCursor < 0) return;
+    const top = listCursor * ROW_H;
+    if (top < listBox.scrollTop || top + ROW_H > listBox.scrollTop + listBox.clientHeight) {
+      listBox.scrollTop = Math.max(0, top - listBox.clientHeight / 2);
     }
   }
 
+  listBox.addEventListener("keydown", (e) => {
+    if (!items.length) return;
+    let handled = true;
+    switch (e.key) {
+      case "ArrowDown": listCursor = Math.min(items.length - 1, listCursor + 1); break;
+      case "ArrowUp": listCursor = Math.max(0, listCursor - 1); break;
+      case "Home": listCursor = 0; break;
+      case "End": listCursor = items.length - 1; break;
+      case "Enter":
+        if (listCursor >= 0) seek(items[listCursor].tMs, { scroll: true });
+        break;
+      default: handled = false;
+    }
+    if (!handled) return;
+    e.preventDefault();
+    e.stopPropagation();
+    ensureCursorVisible();
+    renderWindow(true);
+    if (listCursor >= 0) {
+      const it = items[listCursor];
+      announce(itemLabel(it) + (it.fail ? ", failed" : "") + ", " + fmt(it.tMs));
+    }
+  });
+
+  listBox.addEventListener("scroll", () => renderWindow(false), { passive: true });
+  listBox.addEventListener("click", (e) => {
+    const row = e.target.closest && e.target.closest("[data-i]");
+    if (row) seek(items[+row.dataset.i].tMs, { scroll: true });
+  });
+
+  function listActive() {
+    if (!sizer) return;
+    for (const n of sizer.children) n.classList.toggle("active", +n.dataset.i === activeIndex);
+  }
+
+  function scrollActiveIntoView() {
+    if (activeIndex < 0) return;
+    const top = activeIndex * ROW_H;
+    if (top < listBox.scrollTop || top + ROW_H > listBox.scrollTop + listBox.clientHeight) {
+      listBox.scrollTo({
+        top: Math.max(0, top - listBox.clientHeight / 2),
+        behavior: reduceMotion ? "auto" : "smooth",
+      });
+    }
+  }
+
+  // ---- search ----------------------------------------------------------
+
+  // Strip ANSI escape sequences for display only (the recording is never
+  // modified).
+  function stripAnsi(s) {
+    return s
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+      .replace(/\x1b\][^\x07]*(\x07|\x1b\\)/g, "")
+      .replace(/\x1b[@-_]/g, "")
+      .replace(/\r/g, "");
+  }
+
+  function buildSearchIndex() {
+    const idx = [];
+    for (const ev of cast) {
+      if (ev[1] === "o" || ev[1] === "i") idx.push({ tMs: ev[0] * 1000, kind: "output", text: ev[2] });
+    }
+    for (const it of items) {
+      idx.push({ tMs: it.tMs, kind: it.seq != null ? "command" : "chapter", text: it.title || "", fail: it.fail });
+    }
+    return idx;
+  }
+
+  const MAX_RESULTS = 300;
+
+  function doSearch(q) {
+    results = [];
+    resultsTruncated = false;
+    resultIdx = -1;
+    const needle = q.trim().toLowerCase();
+    if (needle) {
+      outer:
+      for (const ent of searchIndex) {
+        const hay = ent.text.toLowerCase();
+        let from = 0, at;
+        while ((at = hay.indexOf(needle, from)) !== -1) {
+          if (results.length >= MAX_RESULTS) { resultsTruncated = true; break outer; }
+          const raw = ent.text.slice(Math.max(0, at - 40), at + needle.length + 40);
+          const ctx = stripAnsi(raw).replace(/\s+/g, " ");
+          const m = ctx.toLowerCase().indexOf(needle);
+          results.push({
+            tMs: ent.tMs, kind: ent.kind, fail: ent.fail,
+            before: m < 0 ? ctx : ctx.slice(0, m),
+            match: m < 0 ? "" : ctx.slice(m, m + needle.length),
+            after: m < 0 ? "" : ctx.slice(m + needle.length),
+          });
+          from = at + Math.max(1, needle.length);
+        }
+      }
+    }
+    if (results.length) resultIdx = 0;
+    renderResults();
+  }
+
+  function renderResults() {
+    const active = searchEl.value.trim().length > 0;
+    resultsBox.hidden = !active;
+    listBox.hidden = active;
+    resultsBox.textContent = "";
+    if (!active) { updateSearchCount(); return; }
+    if (!results.length) {
+      const d = document.createElement("div");
+      d.className = "result";
+      d.textContent = "no matches";
+      resultsBox.appendChild(d);
+      updateSearchCount();
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    results.forEach((r, i) => {
+      const d = document.createElement("div");
+      d.className = "result" + (i === resultIdx ? " active" : "") + (r.fail ? " fail" : "");
+      d.dataset.i = String(i);
+      d.setAttribute("role", "listitem");
+      const kind = document.createElement("span");
+      kind.className = "kind " + r.kind;
+      kind.textContent = r.kind;
+      const ctx = document.createElement("span");
+      ctx.className = "ctx";
+      ctx.append(document.createTextNode(r.before));
+      if (r.match) {
+        const mk = document.createElement("mark");
+        mk.textContent = r.match;
+        ctx.appendChild(mk);
+      }
+      ctx.append(document.createTextNode(r.after));
+      const ts = document.createElement("span");
+      ts.className = "ts";
+      ts.textContent = fmt(r.tMs);
+      d.append(kind, ctx, ts);
+      frag.appendChild(d);
+    });
+    resultsBox.appendChild(frag);
+    if (resultsTruncated) {
+      const d = document.createElement("div");
+      d.className = "result";
+      d.textContent = "… more matches exist; refine the search";
+      resultsBox.appendChild(d);
+    }
+    updateSearchCount();
+  }
+
+  function updateSearchCount() {
+    if (!searchEl.value.trim()) { searchCount.textContent = ""; return; }
+    searchCount.textContent = results.length
+      ? (resultIdx + 1) + "/" + results.length + (resultsTruncated ? "+" : "")
+      : "0";
+  }
+
+  function stepResult(dir) {
+    if (!results.length) return;
+    if (resultIdx < 0) resultIdx = dir < 0 ? results.length - 1 : 0;
+    else resultIdx = (resultIdx + dir + results.length) % results.length;
+    for (const n of resultsBox.children) n.classList.toggle("active", +n.dataset.i === resultIdx);
+    const r = results[resultIdx];
+    seek(r.tMs, { scroll: true });
+    const active = resultsBox.querySelector(".result.active");
+    if (active) {
+      const top = active.offsetTop;
+      if (top < resultsBox.scrollTop || top + active.offsetHeight > resultsBox.scrollTop + resultsBox.clientHeight) {
+        resultsBox.scrollTo({ top: Math.max(0, top - resultsBox.clientHeight / 2), behavior: reduceMotion ? "auto" : "smooth" });
+      }
+    }
+    updateSearchCount();
+  }
+
+  let searchTimer = 0;
+  searchEl.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => doSearch(searchEl.value), 180);
+  });
+  searchEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      stepResult(e.shiftKey ? -1 : 1);
+    } else if (e.key === "Escape") {
+      searchEl.value = "";
+      doSearch("");
+      searchEl.blur();
+    }
+  });
+  document.getElementById("search-next").addEventListener("click", () => stepResult(1));
+  document.getElementById("search-prev").addEventListener("click", () => stepResult(-1));
+  resultsBox.addEventListener("click", (e) => {
+    const row = e.target.closest && e.target.closest("[data-i]");
+    if (!row) return;
+    resultIdx = +row.dataset.i;
+    stepResult(0);
+  });
+
+  /// Copy text to the clipboard; never executes anything. Resolves to
+  /// whether the copy succeeded.
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(() => true, () => fallbackCopy(text));
+    }
+    return Promise.resolve(fallbackCopy(text));
+  }
+
+  function fallbackCopy(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (_) {}
+    ta.remove();
+    return ok;
+  }
+
+  function copyButton(text) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "copy";
+    b.title = "Copy command (does not run it)";
+    b.setAttribute("aria-label", "Copy command");
+    b.textContent = "⧉";
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      copyText(text).then((ok) => {
+        if (!ok) return;
+        b.textContent = "✓";
+        b.classList.add("copied");
+        setTimeout(() => { b.textContent = "⧉"; b.classList.remove("copied"); }, 1200);
+      });
+    });
+    return b;
+  }
+
+  // ---- data model ------------------------------------------------------
+
+  // Chapters and command boundaries in time order. An automatic chapter is
+  // merged with the command event recorded at the same instant, so the
+  // entry shows the full command and its exit status.
+  function buildItems() {
+    const cmdByTime = new Map();
+    for (const e of events) if (e.e === "command") cmdByTime.set(e.at_ms, e);
+    const out = [];
+    const seenSeq = new Set();
+    for (const e of events) {
+      if (e.e !== "chapter") continue;
+      const it = { tMs: e.at_ms, title: e.title, kind: "chapter" };
+      if (e.source === "auto") {
+        const cmd = cmdByTime.get(e.at_ms);
+        if (cmd) {
+          it.seq = cmd.seq;
+          it.exitCode = cmd.exit_code;
+          it.fail = cmd.exit_code > 0;
+          it.title = cmd.command;
+          seenSeq.add(cmd.seq);
+        }
+      }
+      out.push(it);
+    }
+    for (const e of events) {
+      if (e.e === "bookmark") {
+        out.push({ tMs: e.at_ms, title: e.title, kind: "bookmark" });
+      }
+    }
+    for (const e of events) {
+      if (e.e === "command" && !seenSeq.has(e.seq)) {
+        out.push({
+          tMs: e.at_ms, title: e.command, kind: "command",
+          seq: e.seq, exitCode: e.exit_code, fail: e.exit_code > 0,
+        });
+      }
+    }
+    out.sort((a, b) => a.tMs - b.tMs);
+    return out;
+  }
+
+  let shownMeta = null;
+  let summaryExtra = "";
+
   function showMeta(m) {
+    if (m) shownMeta = m;
+    const md = shownMeta || {};
     const bits = [];
-    if (m.shell) bits.push(m.shell);
-    if (m.mode) bits.push(m.mode + " mode");
-    if (m.title) bits.push("“" + m.title + "”");
-    if (m.duration_ms) bits.push(fmt(m.duration_ms));
-    document.getElementById("meta").textContent = bits.join(" · ") || m.id;
+    if (md.shell) bits.push(md.shell);
+    if (md.mode) bits.push(md.mode + " mode");
+    if (md.title) bits.push("“" + md.title + "”");
+    if (md.duration_ms) bits.push(fmt(md.duration_ms));
+    if (summaryExtra) bits.push(summaryExtra);
+    document.getElementById("meta").textContent = bits.join(" · ") || md.id || "";
   }
 
   // Shared startup for both data sources: the serve build fetches
@@ -225,26 +809,23 @@
       if (ev[1] === "o" || ev[1] === "i" || ev[1] === "r") cast.push(ev);
     }
     events = Array.isArray(evs) ? evs : [];
+    // A compact analytics line, derived locally from the events.
+    const cmds = events.filter((e) => e.e === "command");
+    const failed = cmds.filter((e) => e.exit_code > 0).length;
+    summaryExtra = cmds.length + " command(s)" + (failed ? ", " + failed + " failed" : "");
+    showMeta(null);
     durationMs = cast.length ? cast[cast.length - 1][0] * 1000 : 0;
+    // The timeline spans everything the event log knows about, even when
+    // the last event has no terminal output of its own.
+    for (const e of events) if (e.at_ms > durationMs) durationMs = e.at_ms;
 
     applySize(cols(), rows());
-    chapters = [];
-    const cmdBySeq = {};
-    for (const e of events) {
-      if (e.e === "command") cmdBySeq[e.seq] = e;
-      else if (e.e === "chapter") {
-        const c = {
-          tMs: e.at_ms, title: e.title,
-          seq: e.source === "auto" ? (e.title && parseInt(e.title, 10) || undefined) : undefined,
-        };
-        const cmd = cmdBySeq[c.seq];
-        if (cmd) { c.exitCode = cmd.exit_code; c.fail = cmd.exit_code > 0; c.title = cmd.command; }
-        chapters.push(c);
-      }
-    }
-    chapters.sort((a, b) => a.tMs - b.tMs);
-    buildChapters();
-    writeUntil(0); updateUi();
+    items = buildItems();
+    searchIndex = buildSearchIndex();
+    buildTimeline();
+    buildList();
+    writeUntil(0);
+    updateUi(true);
 
     // In standalone mode the .cast download is a Blob built from the
     // embedded data (no /cast endpoint exists in a file:// context).
@@ -264,31 +845,15 @@
     fetch("/meta").then((r) => r.json()).then((m) => { fetchedMeta = m; showMeta(m); });
     Promise.all([
       fetch("/cast").then((r) => r.text()),
-      fetch("/events").then((r) => r.json())
+      fetch("/events").then((r) => r.json()),
     ]).then(([castText, evs]) => boot(castText, evs, fetchedMeta));
   }
 
-  function seekTo(tMs) {
-    tMs = Math.max(0, Math.min(durationMs, tMs));
-    head = 0; curMs = tMs; term.reset();
-    writeUntil(tMs); updateUi();
-  }
-  function prevChapter() {
-    for (let i = chapters.length - 1; i >= 0; i--) if (chapters[i].tMs < curMs - 200) { seekTo(chapters[i].tMs); return; }
-    seekTo(0);
-  }
-  function nextChapter() {
-    for (const c of chapters) if (c.tMs > curMs + 200) { seekTo(c.tMs); return; }
-    seekTo(durationMs);
-  }
-
-  document.getElementById("progress").addEventListener("click", (e) => {
-    const bar = e.currentTarget;
-    const r = bar.getBoundingClientRect();
-    seekTo(((e.clientX - r.left) / r.width) * durationMs);
-  });
+  // Global shortcuts (ignored while a form control has focus, so typing in
+  // the speed selector or activating a button keeps its native behavior).
   document.addEventListener("keydown", (e) => {
-    if (e.target && /input|textarea|select/i.test(e.target.tagName)) return;
+    if (e.target.closest && e.target.closest("select, input, textarea, button, a")) return;
+    if (e.target === timeline || listBox.contains(e.target)) return; // they handle their own keys
     switch (e.key) {
       case " ":
         e.preventDefault();
@@ -296,22 +861,38 @@
         break;
       case "ArrowLeft":
         e.preventDefault();
-        prevChapter();
+        jumpItem(-1);
         break;
       case "ArrowRight":
         e.preventDefault();
-        nextChapter();
+        jumpItem(1);
+        break;
+      case "Home":
+        e.preventDefault();
+        seek(0);
+        break;
+      case "End":
+        e.preventDefault();
+        seek(durationMs);
         break;
       case "r":
       case "R":
         document.getElementById("restart").click();
+        break;
+      case "/":
+        e.preventDefault();
+        searchEl.focus();
+        searchEl.select();
         break;
     }
   });
 
   if (fit) {
     fit.fit();
-    window.addEventListener("resize", () => fit && fit.fit());
+    window.addEventListener("resize", () => {
+      fit && fit.fit();
+      renderWindow(true);
+    });
   }
   requestAnimationFrame(tick);
 })();

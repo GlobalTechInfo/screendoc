@@ -79,18 +79,26 @@ without losing content.
 ## Encryption
 
 `--encrypt` (or `encrypt = true` in the config) stores the content files as
-AES-256-GCM record streams under a 32-byte key at `~/.screendoc/key`
-(mode 0600). Reading is transparent: `Session::cast_text()` and friends
-decrypt in memory, so redaction, search, and rendering work unchanged.
-Session directories are 0700 on Unix; a session captures a terminal, which
-is assumed to contain secrets.
+AES-256-GCM record logs under a 32-byte key at `~/.screendoc/key`
+(mode 0600). The current format (`SDOC2ENC`) binds every record to its
+file, kind and sequence number through the AEAD associated data, and a
+finalized file ends with an authenticated completion record carrying the
+record count, plaintext length and SHA-256 of the content: missing,
+reordered, duplicated or removed records are detected on read. A file
+without that record is an interrupted recording, not a complete one.
+Legacy `SDOC1ENC` files remain readable. Reading is transparent:
+`Session::cast_text()` and friends decrypt in memory, so redaction,
+search, and rendering work unchanged. Session directories are 0700 on
+Unix; a session captures a terminal, which is assumed to contain
+secrets.
 
 ## What is guaranteed, and what is not
 
 - **Guaranteed:** the cast + events logs are well-formed and independently
   verifiable; redaction is applied in place to *all* stored copies of a
   session (cast, events, and rendered artifacts are regenerated from the
-  redacted source); encrypted files are unreadable without the key.
+  redacted source); encrypted files are unreadable without the key, and a
+finalized one cannot be silently truncated.
 - **Not guaranteed:** redaction of derived artifacts that existed *before*
   the redaction (delete and re-render), and confidentiality against an
   attacker who also holds `~/.screendoc/key`.

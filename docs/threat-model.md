@@ -36,14 +36,36 @@ rewritten — delete and re-render.
 
 ### T2 — Key material on the same machine as the ciphertext
 
-`--encrypt` uses AES-256-GCM under `~/.screendoc/key` (0600). This
-protects the store against *other* users and against someone reading a
-copy of the session directory, not against an attacker who also
-compromised the key file.
+`--encrypt` uses AES-256-GCM under `~/.screendoc/key` (0600). Records are
+sequence-numbered and bound to their file, and a finalized log carries a
+completion manifest, so deleting, reordering or duplicating records is
+detected. This protects the store against *other* users and against
+someone reading a copy of the session directory, not against an attacker
+who also compromised the key file.
 
-**Mitigations:** 0600 key file, 0700 session dirs; the key never leaves
-the machine and is not embedded in any artifact. **Residual:** full
-host compromise defeats encryption by definition.
+**Mitigations:** 0600 key file, 0700 data root and session dirs; the key
+never leaves the machine and is not embedded in any artifact.
+`meta.json` stays plaintext by design (listing/pruning without the key)
+and holds only non-secret metadata: id, timestamps, mode, size,
+duration, shell, cwd, Git repository name/branch/commit, and for
+unencrypted recordings the title.
+`screendoc doctor` flags loose permissions, symlinked session paths, and
+a symlinked or non-regular key file. **Residual:** full host compromise
+defeats encryption by definition.
+
+### T2b — Symlink or permission tampering in the store
+
+A local attacker who can write inside `~/.screendoc` could plant a
+symlink at a content-file path so a later rewrite (redaction, metadata
+save) clobbers an unrelated file, or widen permissions so secrets become
+readable.
+
+**Mitigations:** the data root and session dirs are refused if they are
+symlinks; content files are recreated exclusively (never written through
+a symlink) on every rewrite; files are created 0600 and directories 0700
+at creation time; the key file is rejected if it is not a regular file or
+has group/other access. **Residual:** an attacker who already controls the
+user's account can read the store directly.
 
 ### T3 — Command injection via recorded content
 

@@ -1,0 +1,80 @@
+# Releases, upgrades and migrations
+
+## Where release notes live
+
+[`CHANGELOG.md`](../CHANGELOG.md) is the canonical, human-readable release
+notes file, following [Keep a Changelog](https://keepachangelog.com/) and
+Semantic Versioning. Every release has an entry; the GitHub release page
+mirrors it.
+
+Each entry covers:
+
+- user-visible features, fixes and security changes;
+- breaking changes, deprecations and removed options;
+- minimum supported Rust version and platform changes;
+- session/storage/event format changes and what they mean for old data;
+- upgrade instructions, and rollback limitations;
+- known issues and workarounds.
+
+## Versioning
+
+- Versions are SemVer (`v0.5.0`); while the project is `0.x`, a minor bump
+  may contain breaking CLI changes (always listed in the changelog).
+- The public session format has its own version (`event_schema` in
+  `meta.json`, documented in [event-schema.md](event-schema.md)) that is
+  independent of the binary version. Additive format changes keep the
+  version; incompatible ones bump it.
+
+## Upgrading
+
+1. Read the changelog entry for the new version.
+2. Install over the old binary (installers replace it; `cargo install`
+   updates it).
+3. Existing sessions keep working: the current binary reads the current
+   and the previous schema version, and legacy encrypted files
+   (`SDOC1ENC`) remain readable.
+
+## Rollback limitations
+
+- **Encrypted files are forward-only.** A newer release writes
+  `SDOC2ENC` logs; an older release that only knows `SDOC1ENC` cannot read
+  them. Export the data you need (cast/Markdown/JSON) *before* rolling
+  back a binary, or keep the newer binary for reading.
+- **No automatic migration is ever claimed to be reversible** unless the
+  reverse path is tested; the changelog says explicitly which migrations
+  can be undone and which cannot.
+- Metadata added by a newer release (`lifecycle`, `event_schema`, `git`,
+  …) is ignored by older readers - downgrading is safe for *plaintext*
+  sessions, but old binaries may drop those fields when they rewrite
+  `meta.json`.
+
+## Migration policy
+
+- No silent in-place format migration: a session written by an old version
+  is read as-is (legacy reader path).
+- If a future version stops reading an old format, the release notes say
+  so, ship a migration command, and keep fixtures for both versions.
+- Recovery (`screendoc recover`) repairs interrupted sessions from
+  authenticated data only; it never fabricates content.
+
+## Security fixes
+
+Security issues are disclosed privately first ([SECURITY.md](../SECURITY.md)).
+A security release describes impact and remediation without publishing
+exploit details, and credits the reporter unless they prefer otherwise.
+
+## Release checklist (maintainers)
+
+Before tagging `v*`:
+
+- [ ] `CHANGELOG.md` has an entry for the version (features, fixes,
+      breaking changes, migration notes, known issues).
+- [ ] `Cargo.toml` version matches the tag.
+- [ ] `cargo fmt --check`, `cargo lint`, `cargo test --workspace` pass.
+- [ ] `UPDATE_CLI_REF=1 cargo test -p screendoc --test cli_reference` was
+      run if the CLI changed (`docs/cli-reference.md` committed).
+- [ ] `scripts/docs-check.sh` passes (links and referenced files).
+- [ ] `scripts/license-audit.sh` was run if dependencies changed.
+- [ ] The docs state which version they describe.
+- [ ] `scripts/release.sh <version>` tags and pushes; the `release`
+      workflow builds and publishes.

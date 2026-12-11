@@ -1,0 +1,35 @@
+# Gitleaks configuration.
+#
+# The repository contains deliberate fake credentials in tests and
+# examples (redaction fixtures, e2e assertions). Every allowlist entry
+# below is reviewed and narrow: it matches a known fixture, not a
+# directory or a generic pattern.
+#
+# Run locally: gitleaks detect --source . (or `gitleaks git`)
+title = "screendoc"
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "PGP public key: public material by design"
+paths = ['''PGP-KEY\.asc$''']
+
+[[allowlists]]
+description = "Redaction fixtures in sdoc-core unit tests"
+paths = ['''crates/sdoc-core/src/redact\.rs$''']
+
+[[allowlists]]
+description = "Fake credentials asserted in the CLI e2e suite"
+paths = ['''crates/screendoc/tests/e2e\.rs$''']
+
+[[allowlists]]
+description = "Fake secret in the redaction example script"
+paths = ['''examples/02-chapters-redact\.sh$''']
+
+[[allowlists]]
+description = "Vendored third-party xterm.js bundle (false positive, not ours)"
+paths = ['''crates/sdoc-render/static/xterm/''']
+
+[[allowlists]]
+description = "Local build output; untracked and gitignored, never committed"
+paths = ['''^target/''']

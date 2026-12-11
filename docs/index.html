@@ -45,6 +45,7 @@
     <a href="#data">Data layout</a> ·
      <a href="#formats">Formats &amp; interop</a> ·
      <a href="#limits">Limitations</a> ·
+     <a href="#docs">Docs</a> ·
      <a href="api/screendoc/index.html">API reference</a>
    </p>
 
@@ -87,6 +88,12 @@ screendoc doctor</code></pre>
     <tr><td><code>list</code> / <code>status</code> / <code>rm</code> / <code>rename</code> / <code>prune</code></td><td>Session lifecycle &amp; retention (<code>prune --json</code> machine output)</td></tr>
     <tr><td><code>config</code></td><td><code>show</code> / <code>get</code> / <code>set</code> the user config</td></tr>
     <tr><td><code>stop</code></td><td>Finalize a background tmux recording</td></tr>
+    <tr><td><code>inspect</code></td><td>Read-only secret preflight before sharing (exit 0 clean / 1 findings / 2 error)</td></tr>
+    <tr><td><code>bookmark</code></td><td>Annotate a moment in a session (shown on the timeline, in Markdown)</td></tr>
+    <tr><td><code>stats</code></td><td>Session analytics: commands, failures, exit codes, idle estimate, activity</td></tr>
+    <tr><td><code>diff</code></td><td>Compare two sessions (commands, normalized output, JSON)</td></tr>
+    <tr><td><code>export</code></td><td>Batch-export with naming templates, <code>--watch</code> for new sessions</td></tr>
+    <tr><td><code>validate</code> / <code>recover</code></td><td>Format check / repair of interrupted sessions</td></tr>
     <tr><td><code>doctor</code> / <code>completions</code></td><td>Environment check / shell completions</td></tr>
   </table>
 
@@ -134,7 +141,28 @@ theme = "xterm"   # xterm | dracula | nord | tokyo | solarized</code></pre>
     <li>The web player binds to 127.0.0.1 only — not for public hosting.</li>
   </ul>
 
-  <p style="color:var(--dim);margin-top:48px">MIT OR Apache-2.0 ·
+  <h2 id="docs">Docs</h2>
+  <ul>
+    <li><a href="getting-started.md">Getting started</a> ·
+        <a href="cookbook.md">Cookbook</a> ·
+        <a href="user-guide.md">User guide</a></li>
+    <li><a href="cli-reference.md">CLI reference</a> ·
+        <a href="configuration.md">Configuration</a></li>
+    <li><a href="security-and-privacy.md">Security &amp; privacy</a> ·
+        <a href="threat-model.md">Threat model</a></li>
+    <li><a href="event-schema.md">Session format schema</a> ·
+        <a href="design.md">Design</a> ·
+        <a href="architecture.md">Architecture &amp; contributor guide</a></li>
+    <li><a href="troubleshooting.md">Troubleshooting &amp; FAQ</a> ·
+        <a href="ci.md">CI/CD recording</a> ·
+        <a href="releases.md">Releases &amp; migration</a></li>
+    <li><a href="remote-storage-evaluation.md">Remote storage evaluation</a> ·
+        <a href="LICENSES.md">Dependency licenses</a></li>
+  </ul>
+
+  <p style="color:var(--dim);margin-top:48px">
+     <span class="pill">docs for screendoc v0.5.0</span>
+     MIT OR Apache-2.0 ·
      <a href="https://github.com/GlobalTechInfo/screendoc">github.com/GlobalTechInfo/screendoc</a></p>
 </div>
 </body>

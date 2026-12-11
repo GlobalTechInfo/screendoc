@@ -36,6 +36,10 @@ fi
 grep -q "^version = \"${TAG}\"" Cargo.toml \
   && echo "==> version in Cargo.toml is ${TAG}" \
   || { echo "note: version in Cargo.toml is not ${TAG} (bump it before tagging)" >&2; }
+grep -q "^## \[${TAG}\]" CHANGELOG.md \
+  && echo "==> CHANGELOG.md has a [${TAG}] entry" \
+  || { echo "error: CHANGELOG.md has no [${TAG}] entry; write the release notes first" >&2; exit 1; }
+./scripts/docs-check.sh
 
 git tag "v${TAG}"
 git push origin "v${TAG}"

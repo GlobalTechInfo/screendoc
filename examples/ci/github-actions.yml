@@ -1,0 +1,36 @@
+# Record a CI workflow with screendoc and upload the report as an artifact.
+#
+# No API key or external service is involved: screendoc runs locally on the
+# runner. Copy this into .github/workflows/ to try it.
+name: recorded-workflow
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install screendoc
+        run: cargo install --path . --locked
+
+      - name: Record the build and tests
+        run: |
+          examples/ci/ci-record.sh --out artifacts --html \
+            "build=cargo build --workspace" \
+            "tests=cargo test --workspace"
+
+      # Upload even when a recorded step failed, so the report is kept.
+      - name: Upload the screendoc report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: screendoc-report
+          path: artifacts/
+          retention-days: 7
