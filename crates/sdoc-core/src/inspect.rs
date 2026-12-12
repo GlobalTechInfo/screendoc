@@ -84,6 +84,7 @@ pub fn default_limitations() -> Vec<String> {
         "a secret split across output chunks, ANSI escapes or event boundaries may be missed",
         "only stored text is scanned; rendered artifacts (GIF/MP4/HTML) and frame images are not",
         "encoded or transformed payloads (base64, compressed) are not decoded before matching",
+        "matching is line-oriented: a multiline secret (e.g. a PEM block spanning lines) may be missed",
         "coverage is exactly the applied rule set: review it before trusting a clean result",
     ]
     .iter()

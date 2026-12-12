@@ -140,43 +140,59 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
     let mut storage_error: Option<anyhow::Error> = None;
 
     let mut reader = master.try_clone_reader().context("failed to clone pty reader")?;
-    let mut buf = [0u8; 8192];
+    // A blocking read would keep a silent command (`sleep 600`) running
+    // after SIGTERM; read in a helper thread and poll with a timeout so
+    // the stop flag is always honored promptly.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            // A read error means the pty was torn down (EIO on Linux once
+            // every slave is closed), which ends the stream.
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
     loop {
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
             interrupted = true;
             let _ = child.kill();
             break;
         }
-        // A read error here means the pty was torn down (EIO on Linux once
-        // every slave is closed), which we treat as end-of-stream.
-        match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let now_ms = t0.elapsed().as_millis() as u64;
-                let (clean, markers) = demuxer.feed(&buf[..n]);
-                let clean_str = String::from_utf8_lossy(&clean);
-                if let Err(e) = cast
-                    .output(now_ms, &clean_str)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|()| -> anyhow::Result<()> {
-                        for m in markers {
-                            for ev in m.to_events(now_ms) {
-                                if matches!(ev, Event::Command { .. }) {
-                                    commands += 1;
-                                }
-                                session.append_event(&ev)?;
+        let chunk = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(c) => c,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        {
+            let now_ms = t0.elapsed().as_millis() as u64;
+            let (clean, markers) = demuxer.feed(&chunk);
+            let clean_str = String::from_utf8_lossy(&clean);
+            if let Err(e) = cast.output(now_ms, &clean_str).map_err(anyhow::Error::from).and_then(
+                |()| -> anyhow::Result<()> {
+                    for m in markers {
+                        for ev in m.to_events(now_ms) {
+                            if matches!(ev, Event::Command { .. }) {
+                                commands += 1;
                             }
+                            session.append_event(&ev)?;
                         }
-                        Ok(())
-                    })
-                {
-                    if sdoc_core::is_storage_full(e.as_ref()) {
-                        storage_error = Some(e);
-                        let _ = child.kill();
-                        break;
                     }
-                    return Err(e);
+                    Ok(())
+                },
+            ) {
+                if sdoc_core::is_storage_full(e.as_ref()) {
+                    storage_error = Some(e);
+                    let _ = child.kill();
+                    break;
                 }
+                return Err(e);
             }
         }
     }
@@ -318,12 +334,17 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
 
     let mut interrupted = false;
     let mut storage_error: Option<anyhow::Error> = None;
-    for chunk in rx {
+    loop {
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
             interrupted = true;
             let _ = child.kill();
             break;
         }
+        let chunk = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(c) => c,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let now_ms = t0.elapsed().as_millis() as u64;
         let (clean, markers) = demuxer.feed(&chunk);
         let clean_str = String::from_utf8_lossy(&clean);

@@ -171,11 +171,26 @@ impl SessionKey {
         fill(&mut k).map_err(|e| CoreError::Other(format!("CSPRNG unavailable: {e}")))?;
         match Self::create_new(path, &k) {
             Ok(()) => Ok(Self(k)),
-            // Another process won the race: read and validate its key.
-            Err(_) if path.exists() => match Self::read_existing(path)? {
-                Some(key) => Ok(key),
-                None => Err(CoreError::Other("key file vanished during creation".into())),
-            },
+            // Another process won the race: wait briefly for it to finish
+            // writing (on platforms without atomic publish the file can be
+            // observed empty or short), then read and validate its key.
+            Err(_) if path.exists() => {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    match Self::read_existing(path) {
+                        Ok(Some(key)) => return Ok(key),
+                        Ok(None) => {
+                            return Err(CoreError::Other(
+                                "key file vanished during creation".into(),
+                            ));
+                        }
+                        Err(_) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             Err(e) => Err(e),
         }
     }
