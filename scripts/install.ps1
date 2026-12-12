@@ -99,18 +99,19 @@ try {
     }
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
 }
-finally {
-    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
-}
+# NOTE: $tmp is cleaned up only after the extracted binary has been used
+# (cleaning it in a `finally` here would delete it before the search).
 
 # ---------------- install ----------------
 if (-not (Test-Path $InstallDir)) { New-Item -ItemType Directory -Path $InstallDir | Out-Null }
 $extracted = Get-ChildItem -Path $tmp -Filter "screendoc.exe" -Recurse | Select-Object -First 1
 if (-not $extracted) {
+    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
     Warn2 "download failed for $apiVersion (artifact not available yet) — use `cargo build --release` from a checkout."
     exit 1
 }
 Copy-Item $extracted.FullName $Bin -Force
+if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
 Say "installed $Bin ($apiVersion)"
 
 if (-not $NoPath) {

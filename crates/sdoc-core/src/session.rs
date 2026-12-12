@@ -732,20 +732,14 @@ impl Session {
         };
 
         let Some(reason) = stopped else {
-            if !complete
-                && self
-                    .read_meta()
-                    .map(|m| m.state() == crate::event::Lifecycle::Finalized)
-                    .unwrap_or(false)
-            {
-                // A finalized session's log must end with its completion
-                // record: it is readable only up to a prefix, so data is
-                // missing (or was removed).
+            if !complete {
+                // No completion record: the log is only readable up to a
+                // prefix, so data may be missing (an interrupted recording, or
+                // a removed tail). Never let recovery call that finalized.
                 report.files.push(FileRecovery {
                     file: name.into(),
                     action: RecoveryAction::Untouched,
-                    detail: "incomplete: no completion record although the session was finalized"
-                        .into(),
+                    detail: "incomplete: no completion record (unsealed log)".into(),
                 });
                 return Ok(true);
             }

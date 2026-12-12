@@ -197,6 +197,15 @@ pub fn render_markdown(
             let pre = apply_policy(&strip_ansi(&seg.output), opts.secrets, &mut scratch);
             let clean = clean_output(&pre);
             let clean = apply_policy(&clean, opts.secrets, &mut red);
+            // One occurrence may match in both passes (the second sees the
+            // masked value); a CR may leave one visible only in the first.
+            // Per rule, the larger count is the honest one.
+            for hit in &scratch.by_rule {
+                match red.by_rule.iter_mut().find(|h| h.rule == hit.rule) {
+                    Some(h) => h.masked = h.masked.max(hit.masked),
+                    None => red.by_rule.push(hit.clone()),
+                }
+            }
             if !clean.trim().is_empty() {
                 let fence = fence_for(&clean);
                 writeln!(md, "{fence}text")?;
