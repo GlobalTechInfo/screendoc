@@ -191,8 +191,10 @@ pub fn render_markdown(
             // Detect on the ANSI-normalized text first (a CR may still
             // separate an assignment label from its value), then again on the
             // final visible text so cleanup cannot introduce an unscanned
-            // match. A value masked in the first pass is not re-counted.
-            let pre = apply_policy(&strip_ansi(&seg.output), opts.secrets, &mut red);
+            // match. The first pass masks without accounting: the second pass
+            // then counts each source occurrence once.
+            let mut scratch = RedactionSummary::new(opts.secrets);
+            let pre = apply_policy(&strip_ansi(&seg.output), opts.secrets, &mut scratch);
             let clean = clean_output(&pre);
             let clean = apply_policy(&clean, opts.secrets, &mut red);
             if !clean.trim().is_empty() {

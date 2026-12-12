@@ -398,10 +398,6 @@ impl TmuxRecorder {
             })?;
         }
 
-        // The raw capture is plaintext; once its content is demuxed into
-        // the (possibly encrypted) cast it must not stay on disk.
-        let _ = std::fs::remove_file(self.session.dir().join("raw.bin"));
-
         let end_ms = now_unix_ms().saturating_sub(self.t0_unix_ms);
         self.session
             .append_event(&Event::SessionEnd { at_ms: end_ms, reason: "stopped".into() })?;
@@ -413,6 +409,9 @@ impl TmuxRecorder {
         self.session.seal()?;
         self.cast.finish()?;
         guard.commit()?;
+        // The raw capture is plaintext; delete it only now that the cast was
+        // persisted (a failed write keeps it for recovery).
+        let _ = std::fs::remove_file(self.session.dir().join("raw.bin"));
         Session::clear_active(self.session.id())?;
 
         Ok(TmuxSummary { session: self.session, commands })

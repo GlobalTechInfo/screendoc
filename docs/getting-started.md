@@ -18,7 +18,8 @@ curl -fsSL https://raw.githubusercontent.com/GlobalTechInfo/screendoc/main/scrip
 **Windows** (PowerShell, from a checkout of the repository):
 
 ```powershell
-git clone https://github.com/GlobalTechInfo/screendoc && cd screendoc
+git clone https://github.com/GlobalTechInfo/screendoc
+cd screendoc
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 

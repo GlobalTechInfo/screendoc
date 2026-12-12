@@ -616,6 +616,9 @@ impl Session {
         report.lifecycle_after = after;
         if after != before && !dry_run {
             self.mark(after)?;
+            // A recovered session must not stay "active" (status would
+            // still report it, and the next recovery would refuse it).
+            Self::clear_active(&self.id)?;
         } else if after != before {
             report.files.push(FileRecovery {
                 file: "meta.json".into(),
