@@ -65,7 +65,7 @@ screendoc doctor</code></pre>
     <tr><th>Mode</th><th>What it captures</th><th>How</th></tr>
     <tr><td>Wrapper</td><td>A command in a fresh pty</td>
         <td><code>screendoc record &lt;cmd&gt;</code> (bash rcfile + inline OSC 90 markers)</td></tr>
-    <tr><td>Ambient</td><td>Your running interactive shell</td>
+    <tr><td>Ambient</td><td>Commands from your running shell (journal, no output)</td>
         <td><code>screendoc on</code> / <code>screendoc off</code> (PROMPT_COMMAND hooks, bash/zsh/fish)</td></tr>
     <tr><td>tmux pane</td><td>One pane of a live tmux session</td>
         <td><code>screendoc record --tmux [pane]</code> (<code>pipe-pane</code>)</td></tr>

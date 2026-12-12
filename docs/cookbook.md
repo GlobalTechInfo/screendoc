@@ -9,8 +9,10 @@ you need, and shows what to expect. Runnable versions live in
 **Needs:** bash, the installer you are documenting.
 
 ```sh
-screendoc record --size 120x40 bash -lc 'make install 2>&1 | tee /tmp/install.log'
+screendoc record --size 120x40 bash -lc 'set -o pipefail; make install 2>&1 | tee /tmp/install.log'
 ```
+
+(`pipefail` keeps the installer's exit status instead of `tee`'s.)
 
 **Expect:** a finalized session; the log file is a copy of the output.
 Then export: `screendoc render <id> --md` for a reviewable install guide.

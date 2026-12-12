@@ -36,6 +36,9 @@ Each entry covers:
 
 ## Rollback limitations
 
+- **Key file restrictions:** the key must be a regular file with
+  owner-only permissions; symlinked keys and a symlinked data root are
+  rejected (move the real directory into place instead of linking it).
 - **Encrypted files are forward-only.** A newer release writes
   `SDOC2ENC` logs; an older release that only knows `SDOC1ENC` cannot read
   them. Export the data you need (cast/Markdown/JSON) *before* rolling

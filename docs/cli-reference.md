@@ -235,7 +235,7 @@ Options and arguments:
 
 ### `screendoc inspect`
 
-Preflight a session before sharing: scan for likely secrets without modifying it
+Preflight a session before sharing: scan for likely secrets
 
 ```
 Usage: screendoc inspect [OPTIONS] <ID>

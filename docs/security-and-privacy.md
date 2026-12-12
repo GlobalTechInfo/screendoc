@@ -49,9 +49,10 @@ the session; a forced kill leaves it `interrupted` for
 ```
 
 Exports (GIF, MP4, WebM, cast, HTML player, Markdown, JSON) are written
-wherever you ask with `--out`, and are **not** encrypted. Temporary files
-are created inside the session directory with owner-only permissions and
-cleaned up (stale ones on the next open).
+wherever you ask with `--out`, and are **not** encrypted. Scratch files
+from atomic writes are created next to their target with owner-only
+permissions and removed on success or failure (stale ones on the next
+open); the tmux capture (`raw.bin`) is removed on a clean stop.
 
 There is no cache directory and no hidden copy elsewhere.
 

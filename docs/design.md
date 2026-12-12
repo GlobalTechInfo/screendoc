@@ -86,7 +86,11 @@ finalized file ends with an authenticated completion record carrying the
 record count, plaintext length and SHA-256 of the content: missing,
 reordered, duplicated or removed records are detected on read. A file
 without that record is an interrupted recording, not a complete one.
-Legacy `SDOC1ENC` files remain readable. Reading is transparent:
+The file starts with the ASCII magic `SDOC2ENC`, a one-byte file kind
+(cast/events/markers), a header length and a random 16-byte per-file id
+that every record's associated data binds; a `sealed` record follows the
+header so even an empty log is authenticated. Legacy `SDOC1ENC` files
+remain readable. Reading is transparent:
 `Session::cast_text()` and friends decrypt in memory, so redaction,
 search, and rendering work unchanged. Session directories are 0700 on
 Unix; a session captures a terminal, which is assumed to contain

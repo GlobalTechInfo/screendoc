@@ -416,9 +416,9 @@ pub enum Command {
         json: bool,
     },
 
-    /// Preflight a session before sharing: scan for likely secrets
-    /// without modifying it.
+    /// Preflight a session before sharing: scan for likely secrets.
     ///
+    /// Read-only unless --apply is given (which redacts after review).
     /// Exit codes: 0 = no findings, 1 = findings, 2 = scan error.
     Inspect {
         /// The session id.

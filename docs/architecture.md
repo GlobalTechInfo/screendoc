@@ -58,8 +58,9 @@ share one rasterization/ffmpeg pass; text exporters work from the view.
 - Encryption and redaction live in `sdoc-core` (`encryption.rs`,
   `redact.rs`); every CLI path that reads or rewrites content goes through
   `Session`'s methods, which own permissions and symlink safety.
-- The secret policy (`SecretPolicy`) is shared by exporters, `inspect`
-  and `diff`; do not add a new output path that bypasses it.
+- The secret policy (`SecretPolicy`) is shared by the exporters (and
+  `diff` output); `inspect` applies an explicit rule set instead. Do not
+  add a new output path that bypasses the policy.
 - `docs/threat-model.md` is the canonical threat analysis;
   `docs/security-and-privacy.md` is the user-facing summary. Update both
   when changing encryption, redaction or storage.

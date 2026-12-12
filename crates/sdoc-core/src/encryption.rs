@@ -566,27 +566,19 @@ impl SessionKey {
     /// files too (their records are independently authenticated, so a
     /// prefix is still meaningful).
     pub fn recover_log(&self, path: &std::path::Path) -> Result<DecryptedLog> {
-        let head = {
-            let mut head = [0u8; 8];
-            let mut f = fs::File::open(path)
-                .map_err(|e| CoreError::Other(format!("failed to read {}: {e}", path.display())))?;
-            use std::io::Read as _;
-            let n = f.read(&mut head)?;
-            head[..n].to_vec()
-        };
-        if head.starts_with(MAGIC_V2) {
-            return self.parse_log(path);
+        let bytes = fs::read(path)
+            .map_err(|e| CoreError::Other(format!("failed to read {}: {e}", path.display())))?;
+        if bytes.starts_with(MAGIC_V2) {
+            return self.parse_bytes(&bytes);
         }
-        if head.starts_with(MAGIC) {
-            return self.recover_v1(path);
+        if bytes.starts_with(MAGIC) {
+            return self.recover_v1(&bytes);
         }
         Err(CoreError::Decryption(format!("{} is not an encrypted log", path.display())))
     }
 
     /// Salvage the authenticated prefix of a legacy v1 file.
-    fn recover_v1(&self, path: &std::path::Path) -> Result<DecryptedLog> {
-        let bytes = fs::read(path)
-            .map_err(|e| CoreError::Other(format!("failed to read {}: {e}", path.display())))?;
+    fn recover_v1(&self, bytes: &[u8]) -> Result<DecryptedLog> {
         let cipher = Aes256Gcm::new_from_slice(&self.0)
             .map_err(|e| CoreError::Other(format!("invalid key: {e}")))?;
         let mut out = Vec::new();
@@ -594,34 +586,38 @@ impl SessionKey {
         let mut off = MAGIC.len();
         let mut stopped = None;
         while off < bytes.len() {
-            let read = (|| -> Result<Vec<u8>> {
+            let read = (|| -> Result<(Vec<u8>, usize)> {
                 let len_u32: [u8; 4] = bytes
                     .get(off..off + 4)
                     .ok_or_else(|| CoreError::Decryption("truncated record header".into()))?
                     .try_into()
                     .expect("4 bytes");
                 let len = u32::from_le_bytes(len_u32) as usize;
+                let end = off
+                    .checked_add(4)
+                    .and_then(|o| o.checked_add(len))
+                    .ok_or_else(|| CoreError::Decryption("record length overflows".into()))?;
                 let payload = bytes
-                    .get(off + 4..off + 4 + len)
+                    .get(off + 4..end)
                     .ok_or_else(|| CoreError::Decryption("truncated record".into()))?;
                 if payload.len() < 12 {
                     return Err(CoreError::Decryption("short record (missing nonce)".into()));
                 }
                 let (nonce, ct) = payload.split_at(12);
-                cipher
+                let pt = cipher
                     .decrypt(&generic_array::GenericArray::from_slice(nonce).to_owned(), ct)
                     .map_err(|_| {
                         CoreError::Decryption(
                             "authentication failed (wrong key or corrupt file)".into(),
                         )
-                    })
+                    })?;
+                Ok((pt, end))
             })();
             match read {
-                Ok(pt) => {
+                Ok((pt, next)) => {
                     out.extend_from_slice(&pt);
                     records += 1;
-                    off += 4 + u32::from_le_bytes(bytes[off..off + 4].try_into().expect("4 bytes"))
-                        as usize;
+                    off = next;
                 }
                 Err(CoreError::Decryption(reason)) => {
                     stopped = Some(reason);
@@ -639,14 +635,16 @@ impl SessionKey {
     fn parse_log(&self, path: &std::path::Path) -> Result<DecryptedLog> {
         let bytes = fs::read(path)
             .map_err(|e| CoreError::Other(format!("failed to read {}: {e}", path.display())))?;
+        self.parse_bytes(&bytes)
+    }
+
+    /// The shared v2 parser over already-read bytes.
+    fn parse_bytes(&self, bytes: &[u8]) -> Result<DecryptedLog> {
         if !bytes.starts_with(MAGIC_V2) {
-            return Err(CoreError::Decryption(format!(
-                "{} is not a v2 encrypted log",
-                path.display()
-            )));
+            return Err(CoreError::Decryption("not a v2 encrypted log".into()));
         }
-        let kind = v2_kind(&bytes)?;
-        let file_id = v2_file_id(&bytes)?;
+        let kind = v2_kind(bytes)?;
+        let file_id = v2_file_id(bytes)?;
         let cipher = Aes256Gcm::new_from_slice(&self.0)
             .map_err(|e| CoreError::Other(format!("invalid key: {e}")))?;
         let mut out = Vec::new();
@@ -672,7 +670,7 @@ impl SessionKey {
                         if saw_sealed {
                             return Err(CoreError::Decryption("duplicate sealed record".into()));
                         }
-                        let pt = open_record(&cipher, &bytes, &mut off, kind, &file_id, rec, None)?;
+                        let pt = open_record(&cipher, bytes, &mut off, kind, &file_id, rec, None)?;
                         if !pt.is_empty() {
                             return Err(CoreError::Decryption("sealed record is not empty".into()));
                         }
@@ -686,7 +684,7 @@ impl SessionKey {
                     REC_DATA => {
                         let pt = open_record(
                             &cipher,
-                            &bytes,
+                            bytes,
                             &mut off,
                             kind,
                             &file_id,
@@ -701,7 +699,7 @@ impl SessionKey {
                     REC_COMPLETE => {
                         let pt = open_record(
                             &cipher,
-                            &bytes,
+                            bytes,
                             &mut off,
                             kind,
                             &file_id,

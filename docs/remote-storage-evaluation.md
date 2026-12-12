@@ -41,7 +41,7 @@ network attacker, and an attacker holding a stolen link or token.
 | Threat | Mitigation |
 |---|---|
 | Server or operator reads recordings | Client-side encryption; the server stores ciphertext only |
-| Stolen share link | Short expiry, revocable tokens, optional passphrase, access limited to one session |
+| Stolen share link | Short expiry (enforced server-side for retrieval; already-downloaded copies cannot be recalled), revocable tokens, optional passphrase, access limited to one session |
 | Stolen user token | Token scoped to an account, revocable, short-lived, auditable |
 | Link guessing or enumeration | 128-bit random share ids, rate limiting |
 | Metadata leakage | Encrypt names and titles too; the server sees sizes and timestamps only |
