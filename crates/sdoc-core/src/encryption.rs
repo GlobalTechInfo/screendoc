@@ -389,6 +389,13 @@ impl Drop for EncWriter {
     }
 }
 
+impl crate::cast::CastSink for EncWriter {
+    /// Write the completion record; the error reaches the finalizer.
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.log.finish().map_err(std::io::Error::other)
+    }
+}
+
 impl Write for EncWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.log.append(buf).map_err(std::io::Error::other)?;

@@ -101,6 +101,13 @@ pub fn start(target: Option<&str>, encrypt: bool) -> Result<TmuxRecorder> {
         bail!("tmux target `{resolved}` not found: {stderr}");
     }
     let (cols, rows) = parse_pane_size(&String::from_utf8_lossy(&probe.stdout))?;
+    let pane_cwd = std::process::Command::new(&tmux)
+        .args(["display-message", "-p", "-t", &resolved, "#{pane_current_path}"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|p| !p.is_empty());
 
     let meta = Meta {
         id: new_session_id(),
@@ -117,7 +124,8 @@ pub fn start(target: Option<&str>, encrypt: bool) -> Result<TmuxRecorder> {
         title: if encrypt { None } else { Some(format!("tmux {resolved}")) },
         group: None,
         event_schema: None,
-        git: sdoc_core::git::capture(None),
+        // The pane's directory, not the recorder's (they can differ).
+        git: sdoc_core::git::capture(pane_cwd.as_deref().map(std::path::Path::new)),
     };
     let session = if encrypt { Session::create_encrypted(&meta)? } else { Session::create(&meta)? };
     session.set_active()?;

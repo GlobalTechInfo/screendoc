@@ -813,8 +813,22 @@ fn export_batch(
             if watch && !watch_state.should_export(meta) {
                 continue;
             }
-            let session = Session::open(&meta.id)?;
-            let dir = session_out_dir(out, template, meta)?;
+            // One session's setup failure must not lose the others.
+            let setup: Result<(Session, std::path::PathBuf)> = (|| {
+                let session = Session::open(&meta.id)?;
+                let dir = session_out_dir(out, template, meta)?;
+                Ok((session, dir))
+            })();
+            let (session, dir) = match setup {
+                Ok(v) => v,
+                Err(e) => {
+                    if watch {
+                        watch_state.mark_failed(&meta.id);
+                    }
+                    failed.push(serde_json::json!({"session": meta.id, "error": format!("{e:#}")}));
+                    continue;
+                }
+            };
             let mut opts = base_opts.clone();
             opts.out_dir = dir.clone();
             match sdoc_render::export(&session, &exporters, &opts, &cfg) {

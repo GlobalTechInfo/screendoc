@@ -3,12 +3,24 @@ use std::io::{BufWriter, Write};
 
 use crate::event::Size;
 
+/// A cast sink that may need a final, fallible step when the stream ends
+/// (the encrypted record log writes its completion record there).
+pub trait CastSink: Write {
+    /// Finish the stream. Called once by [`CastWriter::finish`]; the
+    /// default is a no-op.
+    fn finish(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl CastSink for File {}
+
 /// Writer for asciinema 2.x cast files.
 ///
 /// The file consists of a JSON header object followed by one JSON array per
 /// event, e.g. `["12.345", "o", "data"]`.
 pub struct CastWriter {
-    w: BufWriter<Box<dyn Write>>,
+    w: BufWriter<Box<dyn CastSink>>,
 }
 
 impl std::fmt::Debug for CastWriter {
@@ -26,7 +38,7 @@ impl CastWriter {
 
     /// Create a cast writer over an arbitrary `Write` sink (used for
     /// encrypted sessions, where the sink is an encrypted record stream).
-    pub fn new_w(w: Box<dyn Write>, size: Size) -> std::io::Result<Self> {
+    pub fn new_w(w: Box<dyn CastSink>, size: Size) -> std::io::Result<Self> {
         let mut w = BufWriter::new(w);
         let header = serde_json::json!({
             "version": 2,
@@ -58,9 +70,11 @@ impl CastWriter {
         self.w.flush()
     }
 
-    /// Close the writer, flushing remaining bytes.
+    /// Close the writer: flush, then let the sink write its final record
+    /// (its error is reported, never dropped).
     pub fn finish(mut self) -> std::io::Result<()> {
-        self.flush()
+        self.flush()?;
+        self.w.get_mut().finish()
     }
 
     fn write_event(&mut self, ev: &serde_json::Value) -> std::io::Result<()> {
