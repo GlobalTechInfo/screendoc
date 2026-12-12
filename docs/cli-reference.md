@@ -342,7 +342,7 @@ Options and arguments:
 - `--encrypt`: Encrypt this session's files at rest (AES-256-GCM, key at `~/.screendoc/key`). The `encrypt` config key also enables this by default (default: `false`)
 - `-h, --help`: Print help (see more with '--help')
 - `--size <SIZE>`: Terminal size as `COLSXROWS` (wrapper mode) (default: `120x30`)
-- `--tmux <TARGET>`: Record a tmux pane instead of running a command
+- `--tmux [TARGET]`: Record a tmux pane instead of running a command
 - `--tmux-group <SESSION>`: Record every pane of a tmux session as linked sessions
 
 ### `screendoc recover`
@@ -356,6 +356,7 @@ Usage: screendoc recover [OPTIONS] [ID]
 Options and arguments:
 
 - `--dry-run`: Report what would be done without changing anything (default: `false`)
+- `--force`: Repair even a session that may still be recording (default: `false`)
 - `-h, --help`: Print help (see more with '--help')
 - `<ID>`: The session id (omit to list sessions needing recovery)
 - `--json`: Print a machine-readable report (default: `false`)
@@ -398,7 +399,7 @@ Options and arguments:
 Render derived artifacts (GIF / MP4 / WebM / AV1 / cast / stills / web)
 
 ```
-Usage: screendoc render [OPTIONS] <ID>
+Usage: screendoc render [OPTIONS] [ID]
 ```
 
 Options and arguments:
@@ -412,7 +413,7 @@ Options and arguments:
 - `--gif`: Produce a GIF (default: `false`)
 - `--gif-fps <GIF_FPS>`: Override the GIF frame rate
 - `-h, --help`: Print help
-- `<ID>`: The session id
+- `<ID>`: The session id (not needed with --list-exporters)
 - `--idle-limit <IDLE_LIMIT>`: Idle-time limit in seconds (0 disables compression)
 - `--list-exporters`: List the available exporters and their capabilities, then exit (default: `false`)
 - `--md`: Export a Markdown documentation guide (+ manifest) (default: `false`)

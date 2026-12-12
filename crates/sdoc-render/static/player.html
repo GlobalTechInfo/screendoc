@@ -287,15 +287,23 @@
 
   function seek(tMs, opts) {
     const t = Math.max(0, Math.min(durationMs, tMs));
-    head = 0; curMs = t; term.reset();
+    // The reset goes through the write queue (RIS), so it is processed
+    // after any pending writes from an earlier seek and before the new ones.
+    head = 0; curMs = t; term.write("\x1bc");
     writeUntil(Math.max(0, t - 50));
-    writeUntil(t + 1);
+    writeUntil(t);
     updateUi(true);
     if (opts && opts.scroll) scrollActiveIntoView();
     const idx = indexAt(t);
     announce(
       fmt(t) + (idx >= 0 ? ", " + itemLabel(items[idx]) + (items[idx].fail ? ", failed" : "") : "")
     );
+  }
+
+  let lastAriaSec = -1;
+
+  function describeAt(idx) {
+    return idx >= 0 ? ", " + itemLabel(items[idx]) + (items[idx].fail ? ", failed" : "") : "";
   }
 
   function updateUi(force) {
@@ -308,14 +316,19 @@
       activeIndex = idx;
       markActive();
       listActive();
+    }
+    // The accessible value follows playback too, but only once per second
+    // (a per-frame attribute write is wasted work).
+    const sec = Math.floor(curMs / 1000);
+    if (force || idx !== lastAriaIdx || sec !== lastAriaSec) {
+      lastAriaIdx = idx;
+      lastAriaSec = sec;
       timeline.setAttribute("aria-valuenow", String(Math.round(curMs)));
-      timeline.setAttribute(
-        "aria-valuetext",
-        fmt(curMs) +
-          (idx >= 0 ? ", " + itemLabel(items[idx]) + (items[idx].fail ? ", failed" : "") : "")
-      );
+      timeline.setAttribute("aria-valuetext", fmt(curMs) + describeAt(idx));
     }
   }
+
+  let lastAriaIdx = -1;
 
   function tick(ts) {
     if (playing) {
@@ -333,6 +346,7 @@
   }
 
   playBtn.addEventListener("click", () => {
+    if (!playing && durationMs && curMs >= durationMs) seek(0);
     playing = !playing;
     playBtn.textContent = playing ? "❚❚ pause" : "▶ play";
   });
@@ -410,18 +424,13 @@
   timeline.addEventListener("click", seekFromPointer);
 
   function jumpItem(dir) {
-    let i = activeIndex;
-    if (dir > 0) {
-      i = i < 0 ? 0 : i + 1;
-    } else {
-      // From mid-item, go to this item's start; otherwise the previous one.
-      if (i >= 0 && curMs > items[i].tMs + 250) {
-        // stay on i
-      } else {
-        i -= 1;
-      }
-    }
-    if (i >= 0 && i < items.length) seek(items[i].tMs, { scroll: true });
+    const i = indexAt(curMs);
+    // Forward goes to the next item; backward goes to the current item's
+    // start when mid-item, else to the previous one. Items that share a
+    // timestamp are skipped: seeking to the same millisecond is a no-op.
+    let j = dir > 0 ? i + 1 : i >= 0 && curMs > items[i].tMs ? i : i - 1;
+    while (j >= 0 && j < items.length && items[j].tMs === curMs) j += dir;
+    if (j >= 0 && j < items.length) seek(items[j].tMs, { scroll: true });
   }
 
   timeline.addEventListener("keydown", (e) => {
@@ -483,7 +492,8 @@
         (it.seq != null ? "$ " : it.kind === "bookmark" ? "⚑ " : "◆ ") + itemLabel(it);
       const rc = document.createElement("span");
       rc.className = "rc";
-      rc.textContent = it.exitCode != null ? (it.exitCode === 0 ? "✓" : "✗ " + it.exitCode) : "";
+      rc.textContent =
+        it.exitCode == null ? "" : it.exitCode < 0 ? "?" : it.exitCode === 0 ? "✓" : "✗ " + it.exitCode;
       const ts = document.createElement("span");
       ts.className = "ts";
       ts.textContent = fmt(it.tMs);
@@ -505,6 +515,7 @@
   }
 
   listBox.addEventListener("keydown", (e) => {
+    if (e.target.closest && e.target.closest("button")) return;
     if (!items.length) return;
     let handled = true;
     switch (e.key) {
@@ -564,9 +575,24 @@
 
   function buildSearchIndex() {
     const idx = [];
+    // Reassemble logical lines: output arrives in arbitrary chunks, and a
+    // line split across two cast events must still be findable. Timestamp
+    // is the start of the line; ANSI styling is stripped for matching.
+    let pending = "";
+    let pendingT = 0;
     for (const ev of cast) {
-      if (ev[1] === "o" || ev[1] === "i") idx.push({ tMs: ev[0] * 1000, kind: "output", text: ev[2] });
+      if (ev[1] !== "o" && ev[1] !== "i") continue;
+      if (!pending) pendingT = ev[0] * 1000;
+      pending += ev[2];
+      let nl;
+      while ((nl = pending.indexOf("\n")) !== -1) {
+        const line = pending.slice(0, nl);
+        pending = pending.slice(nl + 1);
+        idx.push({ tMs: pendingT, kind: "output", text: stripAnsi(line) });
+        if (pending) pendingT = ev[0] * 1000;
+      }
     }
+    if (pending) idx.push({ tMs: pendingT, kind: "output", text: stripAnsi(pending) });
     for (const it of items) {
       idx.push({ tMs: it.tMs, kind: it.seq != null ? "command" : "chapter", text: it.title || "", fail: it.fail });
     }
@@ -600,7 +626,6 @@
         }
       }
     }
-    if (results.length) resultIdx = 0;
     renderResults();
   }
 
@@ -655,14 +680,14 @@
   function updateSearchCount() {
     if (!searchEl.value.trim()) { searchCount.textContent = ""; return; }
     searchCount.textContent = results.length
-      ? (resultIdx + 1) + "/" + results.length + (resultsTruncated ? "+" : "")
+      ? Math.max(resultIdx + 1, 1) + "/" + results.length + (resultsTruncated ? "+" : "")
       : "0";
   }
 
   function stepResult(dir) {
     if (!results.length) return;
     if (resultIdx < 0) resultIdx = dir < 0 ? results.length - 1 : 0;
-    else resultIdx = (resultIdx + dir + results.length) % results.length;
+    else if (dir !== 0) resultIdx = (resultIdx + dir + results.length) % results.length;
     for (const n of resultsBox.children) n.classList.toggle("active", +n.dataset.i === resultIdx);
     const r = results[resultIdx];
     seek(r.tMs, { scroll: true });
@@ -678,6 +703,10 @@
 
   let searchTimer = 0;
   searchEl.addEventListener("input", () => {
+    // Do not navigate stale results while the new query is pending.
+    results = [];
+    resultIdx = -1;
+    renderResults();
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => doSearch(searchEl.value), 180);
   });
@@ -746,15 +775,21 @@
   // merged with the command event recorded at the same instant, so the
   // entry shows the full command and its exit status.
   function buildItems() {
+    // Chapters and commands share a timestamp; a queue keeps every command
+    // even when several share one.
     const cmdByTime = new Map();
-    for (const e of events) if (e.e === "command") cmdByTime.set(e.at_ms, e);
+    for (const e of events) {
+      if (e.e !== "command") continue;
+      if (!cmdByTime.has(e.at_ms)) cmdByTime.set(e.at_ms, []);
+      cmdByTime.get(e.at_ms).push(e);
+    }
     const out = [];
     const seenSeq = new Set();
     for (const e of events) {
       if (e.e !== "chapter") continue;
       const it = { tMs: e.at_ms, title: e.title, kind: "chapter" };
       if (e.source === "auto") {
-        const cmd = cmdByTime.get(e.at_ms);
+        const cmd = (cmdByTime.get(e.at_ms) || []).shift();
         if (cmd) {
           it.seq = cmd.seq;
           it.exitCode = cmd.exit_code;
@@ -800,7 +835,7 @@
   // Shared startup for both data sources: the serve build fetches
   // /cast + /events + /meta; the standalone export (screendoc render
   // --web) embeds them in window.__SCREENDOC__ and needs no server.
-  function boot(castText, evs, meta) {
+  function boot(castText, evs, meta, skipped) {
     if (meta) showMeta(meta);
     const lines = castText.trim().split("\n");
     header = JSON.parse(lines[0]);
@@ -812,7 +847,10 @@
     // A compact analytics line, derived locally from the events.
     const cmds = events.filter((e) => e.e === "command");
     const failed = cmds.filter((e) => e.exit_code > 0).length;
-    summaryExtra = cmds.length + " command(s)" + (failed ? ", " + failed + " failed" : "");
+    summaryExtra =
+      cmds.length + " command(s)" +
+      (failed ? ", " + failed + " failed" : "") +
+      (skipped ? ", " + skipped + " malformed record(s) skipped" : "");
     showMeta(null);
     durationMs = cast.length ? cast[cast.length - 1][0] * 1000 : 0;
     // The timeline spans everything the event log knows about, even when
@@ -826,6 +864,8 @@
     buildList();
     writeUntil(0);
     updateUi(true);
+    // A query typed while loading now has an index to search.
+    if (searchEl.value) doSearch(searchEl.value);
 
     // In standalone mode the .cast download is a Blob built from the
     // embedded data (no /cast endpoint exists in a file:// context).
@@ -839,7 +879,12 @@
   }
 
   if (window.__SCREENDOC__) {
-    boot(window.__SCREENDOC__.castText, window.__SCREENDOC__.events, window.__SCREENDOC__.meta);
+    boot(
+      window.__SCREENDOC__.castText,
+      window.__SCREENDOC__.events,
+      window.__SCREENDOC__.meta,
+      window.__SCREENDOC__.skippedEvents || 0
+    );
   } else {
     let fetchedMeta = null;
     fetch("/meta").then((r) => r.json()).then((m) => { fetchedMeta = m; showMeta(m); });
@@ -852,7 +897,10 @@
   // Global shortcuts (ignored while a form control has focus, so typing in
   // the speed selector or activating a button keeps its native behavior).
   document.addEventListener("keydown", (e) => {
-    if (e.target.closest && e.target.closest("select, input, textarea, button, a")) return;
+    if (e.target.closest && e.target.closest("select, input, textarea")) return;
+    if (e.target.closest && e.target.closest("button, a") && (e.key === " " || e.key === "Enter")) {
+      return;
+    }
     if (e.target === timeline || listBox.contains(e.target)) return; // they handle their own keys
     switch (e.key) {
       case " ":

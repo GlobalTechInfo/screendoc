@@ -75,6 +75,10 @@ still readable but carry no completion proof).
 - **Losing the key loses the data.** There is no escrow or recovery.
   Back up `~/.screendoc/key` together with your sessions (and keep the
   backup somewhere safe).
+- The key file must be a regular file with owner-only permissions:
+  symlinked or group/other-readable key files are rejected, and the data
+  root is refused if it is a symlink. `screendoc doctor` reports unsafe
+  storage.
 
 ## Redaction
 
@@ -122,8 +126,10 @@ only known shapes. Review the recording (`screendoc play <id>`) as well.
   after each recording). Exported artifacts are yours to delete.
 - Backups are your responsibility: copy `~/.screendoc` (including the key
   if you use encryption) or export artifacts you want to keep.
-- `screendoc recover` repairs interrupted sessions from authenticated data
-  only, keeps backups of what it rewrites, and never fabricates output.
+- `screendoc recover` repairs interrupted sessions, keeping authenticated
+  records for encrypted files and well-formed lines for plaintext ones,
+  backs up what it rewrites, and never fabricates output. Recovery backups
+  are not redacted - `screendoc redact` removes them.
 
 ## Telemetry and network access
 

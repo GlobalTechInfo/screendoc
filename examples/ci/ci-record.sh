@@ -44,18 +44,24 @@ command -v screendoc >/dev/null 2>&1 || {
 mkdir -p "$out"
 failed=0
 failed_steps=()
+ids=()
 for spec in "$@"; do
   label=${spec%%=*}
   cmd=${spec#*=}
   if [ -z "$label" ] || [ "$label" = "$spec" ]; then
-    echo "bad step `$spec`: expected label=command" >&2
+    # No command substitution here: the spec is data, never executed.
+    echo "bad step '$spec': expected label=command" >&2
     failed=1
     failed_steps+=("$spec")
     continue
   fi
   echo "▶ [$label] $cmd"
-  screendoc record --size 120x40 bash -lc "$cmd"
-  code=$?
+  screendoc record --size 120x40 bash -lc "$cmd" 2>&1 | tee "$out/$label.log"
+  code=${PIPESTATUS[0]}
+  # The id is printed on the finalize line; collect it so only this run's
+  # sessions are exported (the store may not be empty on a reused machine).
+  id=$(sed -n 's/.*session \([0-9][0-9-]*\) .*/\1/p' "$out/$label.log" | tail -n1)
+  [ -n "$id" ] && ids+=("$id")
   if [ "$code" -ne 0 ]; then
     echo "✗ [$label] exited $code"
     failed=1
@@ -63,14 +69,18 @@ for spec in "$@"; do
   fi
 done
 
-# Export everything recorded in this run. On an ephemeral CI runner the
-# store starts empty, so --all is exactly this run's sessions.
+# Export exactly the sessions recorded in this run.
 mkdir -p "$out/report"
-screendoc export --all --out "$out/report" --md ${extra[@]+"${extra[@]}"} --json \
-  > "$out/summary.json" 2> "$out/export.err" || {
-    echo "export failed (see $out/export.err)" >&2
-    failed=1
-  }
+if [ ${#ids[@]} -eq 0 ]; then
+  echo "no sessions were recorded; nothing to export" >&2
+  failed=1
+else
+  screendoc export "${ids[@]}" --out "$out/report" --md ${extra[@]+"${extra[@]}"} --json \
+    > "$out/summary.json" 2> "$out/export.err" || {
+      echo "export failed (see $out/export.err)" >&2
+      failed=1
+    }
+fi
 
 echo "report:  $out/report"
 echo "summary: $out/summary.json"

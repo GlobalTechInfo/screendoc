@@ -117,6 +117,9 @@ The `--web` export and `serve` both use an embedded xterm.js player that
 reads the cast dimensions from the file header, so they are correct for any
 recorded size.
 
+`screendoc list` shows session titles, which can contain text from recorded
+commands: treat its output as potentially sensitive too.
+
 ## Searching and inspecting
 
 ```sh
@@ -142,10 +145,14 @@ screendoc recover <id>          # repair (originals are backed up first)
 ```
 
 Recovery validates each file independently, keeps only data that can be
-safely interpreted (authenticated records, well-formed log lines), and
-discards a corrupt tail rather than guessing. It never fabricates
-terminal output or command events, and a repaired session stays marked
-`interrupted` when data was lost.
+safely interpreted (authenticated records for encrypted files,
+well-formed log lines for plaintext ones), and discards a corrupt tail
+rather than guessing. It never fabricates terminal output or command
+events, and a repaired session stays marked `interrupted` when data was
+lost. Before repairing it copies the original files into
+`.recovery-backup-<time>/` inside the session - those copies are **not**
+redacted, and `screendoc redact` removes them when it runs. A session that
+may still be recording is refused unless `--force` is passed.
 
 Ctrl-C, `kill` (SIGTERM) and a closed terminal (SIGHUP) all stop the
 recorder in order: it finalizes the session and keeps everything captured
@@ -162,11 +169,16 @@ screendoc inspect <id> --pattern 'sk-\w+' --json
 screendoc inspect <id> --apply         # review, confirm, then redact
 ```
 
-`inspect` is read-only: it scans the stored text (cast output, command
-text, chapter titles, end reasons, metadata) and reports the detector,
-file, field and line of each match with a masked preview. It never prints
-the matched credential, and it always states its limitations: regex
-detection is best-effort and cannot guarantee that every secret is found.
+`inspect` is read-only (except with `--apply`): it scans the stored text
+(cast output, command text, chapter titles, end reasons, bookmarks,
+metadata including Git names) with the built-in detectors plus the given
+rules, and reports the detector, file, field and line of each match with
+a masked preview. The rules here are the inspection set (`--no-secret`,
+`--rules`, `--pattern`); the `mask`/`warn`/`allow` policy is the separate
+"what to do with a match" switch used by exporters. It never prints the
+matched credential, and it always states its limitations: regex detection
+is best-effort and cannot guarantee that every secret is found. With
+`--apply` it redacts after confirmation and exits 0.
 
 Exit codes are stable for scripts: `0` no findings, `1` findings, `2`
 scan error. `--json` emits:
@@ -272,5 +284,8 @@ each.
 `markers.jsonl`, `raw.cast`). `meta.json` stays plaintext by design:
 listing, renaming and pruning sessions must work without the key, so
 only non-secret metadata (id, timestamps, mode, size, duration, shell,
-cwd) lives there — never recorded terminal output or command text. The
-`encrypted` sidecar is an empty marker for the same reason.
+cwd, tmux pane target, Git repository/branch/commit) lives there - never
+recorded terminal output or command text. The `encrypted` sidecar is an
+empty marker for the same reason. The key file must be a regular file
+with owner-only permissions (symlinks and loose permissions are
+rejected; `screendoc doctor` checks it).

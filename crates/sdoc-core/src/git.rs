@@ -27,8 +27,8 @@ pub struct GitContext {
 
 impl GitContext {
     /// The abbreviated commit for display.
-    pub fn short_commit(&self) -> &str {
-        &self.commit[..7.min(self.commit.len())]
+    pub fn short_commit(&self) -> String {
+        self.commit.chars().take(7).collect()
     }
 
     /// A one-line summary, e.g. `repo@main abc1234 (dirty)`.
@@ -56,7 +56,11 @@ pub fn capture(dir: Option<&Path>) -> Option<GitContext> {
     let repo = Path::new(&top).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(top);
     let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "HEAD".into());
     let commit = git(dir, &["rev-parse", "HEAD"])?;
-    let dirty = !git(dir, &["status", "--porcelain"]).unwrap_or_default().is_empty();
+    // core.fsmonitor is a repository-configured command that `git status`
+    // would execute: never run repository code while recording.
+    let dirty = !git(dir, &["-c", "core.fsmonitor=false", "status", "--porcelain"])
+        .unwrap_or_default()
+        .is_empty();
     Some(GitContext { repo, branch, commit, dirty })
 }
 

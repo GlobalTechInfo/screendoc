@@ -3,7 +3,7 @@
 recorded-workflow:
   image: rust:latest
   script:
-    - cargo install --path . --locked
+    - cargo install --path crates/screendoc --locked
     - examples/ci/ci-record.sh --out artifacts --html "build=cargo build --workspace" "tests=cargo test --workspace"
   artifacts:
     when: always

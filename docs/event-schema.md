@@ -17,8 +17,9 @@ tool can read a session from this document alone.
 ```
 
 With `--encrypt`, `events.jsonl`, `markers.jsonl` and `raw.cast` are
-encrypted record logs (`SDOC2ENC`; see `docs/design.md`); `meta.json`
-stays plaintext by design so listing works without the key. Readers use
+encrypted record logs (`SDOC2ENC`; the file starts with that ASCII magic;
+see `docs/design.md`); `meta.json` stays plaintext by design so listing
+works without the key. Readers use
 screendoc or the key file at `~/.screendoc/key` to decrypt.
 
 ## meta.json
@@ -40,6 +41,7 @@ Optional fields are omitted when absent, not written as `null`.
 | `group` | string? | tmux session group. |
 | `lifecycle` | string? | `recording`, `finalizing`, `finalized`, `interrupted`, `corrupt`, `recovery_required`. Absent in old sessions. |
 | `event_schema` | u32? | Schema version that wrote the session. Absent means 1. |
+| `git` | object? | Local Git context: `repo`, `branch`, `commit`, `dirty`. Plaintext metadata, like `cwd`. |
 
 Readers must ignore unknown fields.
 
@@ -67,6 +69,9 @@ listed here may be added by newer versions (see *Compatibility*).
   should not rely on strict ordering (events can share a timestamp, and
   the log is appended from several processes in ambient mode). Sort by
   `at_ms` if time order matters.
+- `bookmark` events are annotations added after the fact: they can carry
+  an `at_ms` earlier than the preceding event, so they are exempt from
+  append-order expectations.
 - A session normally starts with `session_start` and ends with
   `session_end`; an interrupted session may lack the final event.
 

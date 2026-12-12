@@ -18,12 +18,13 @@ const META_V1: &str = include_str!("fixtures/meta-v1.json");
 #[test]
 fn documented_sample_parses_without_internals() {
     let events: Vec<Event> = EVENTS_V1.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(events.len(), 6);
+    assert_eq!(events.len(), 7);
     assert!(matches!(events[0], Event::SessionStart { .. }));
     assert!(matches!(events[1], Event::Command { seq: 1, .. }));
     assert!(matches!(events[2], Event::Chapter { .. }));
     assert!(matches!(events[3], Event::Resize { .. }));
-    assert!(matches!(events[5], Event::SessionEnd { .. }));
+    assert!(matches!(events[5], Event::Bookmark { .. }), "bookmark wire format is pinned");
+    assert!(matches!(events[6], Event::SessionEnd { .. }));
     // Timestamps are non-decreasing in the sample.
     let times: Vec<u64> = events.iter().map(|e| e.at_ms()).collect();
     assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");

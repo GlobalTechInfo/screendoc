@@ -2,7 +2,7 @@
 
 Task-oriented recipes. Every example uses synthetic data only, lists what
 you need, and shows what to expect. Runnable versions live in
-[`examples/`](../examples) and run in CI (`examples/run-all.sh`).
+[`examples/`](https://github.com/GlobalTechInfo/screendoc/blob/main/examples) and run in CI (`examples/run-all.sh`).
 
 ## Capture an installation or deployment
 
@@ -70,7 +70,7 @@ screendoc export --all --out artifacts --md --watch
 
 **Expect:** one directory per session under `artifacts/`, a JSON summary on
 stdout, and `--watch` only re-exporting sessions whose metadata changed.
-Runnable example: [`examples/06-batch-export.sh`](../examples/06-batch-export.sh).
+Runnable example: [`examples/06-batch-export.sh`](https://github.com/GlobalTechInfo/screendoc/blob/main/examples/06-batch-export.sh).
 
 ## Use structured output from scripts
 

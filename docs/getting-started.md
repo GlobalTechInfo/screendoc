@@ -59,8 +59,9 @@ Three ways, pick one:
 - `screendoc record --tmux` - stream an existing tmux pane without a
   wrapper (needs tmux).
 
-Ambient recording captures what your shell prints; the wrapper captures
-the exact byte stream. See [user-guide.md](user-guide.md#recording-modes).
+Ambient recording journals your commands and exit codes through shell
+hooks (no terminal output or video); the wrapper captures the exact byte
+stream. See [user-guide.md](user-guide.md#recording-modes).
 
 ## 5. Record inside tmux
 
@@ -68,7 +69,7 @@ the exact byte stream. See [user-guide.md](user-guide.md#recording-modes).
 screendoc record --tmux            # the current pane
 screendoc record --tmux main:0     # a specific pane
 screendoc record --tmux-group work # every pane of a session
-screendoc stop <id>                # stop from another terminal
+screendoc stop --session <id>                # stop from another terminal
 ```
 
 ## 6. Inspect, search and replay

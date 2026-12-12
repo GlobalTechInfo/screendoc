@@ -118,6 +118,9 @@ struct Segment {
     output: String,
     /// Bookmark annotations falling in this segment.
     notes: Vec<String>,
+    /// Whether a chapter event started this segment (still images are
+    /// numbered by chapter, not by segment).
+    has_chapter: bool,
 }
 
 /// Export a loaded session view as Markdown plus manifest into `out_dir`.
@@ -157,11 +160,14 @@ pub fn render_markdown(
         writeln!(md)?;
     }
 
+    let mut chapter_no = 0usize;
     for (i, seg) in segments.iter().enumerate() {
         let title = apply_policy(&seg.title, opts.secrets, &mut red);
         writeln!(md, "## {}. {}", i + 1, inline(&title))?;
         let mut facts = vec![format!("t+{}", fmt_ms(seg.at_ms as usize))];
-        if let Some(code) = seg.exit_code {
+        if let Some(code) = seg.exit_code
+            && opts.sections.commands
+        {
             facts.push(if code == 0 { "exit 0".to_string() } else { format!("exit {code}") });
         }
         writeln!(md, "_{}_", facts.join(" · "))?;
@@ -182,8 +188,8 @@ pub fn render_markdown(
         }
 
         if opts.sections.output {
-            let out = apply_policy(&seg.output, opts.secrets, &mut red);
-            let clean = clean_output(&out);
+            let clean = clean_output(&seg.output);
+            let clean = apply_policy(&clean, opts.secrets, &mut red);
             if !clean.trim().is_empty() {
                 let fence = fence_for(&clean);
                 writeln!(md, "{fence}text")?;
@@ -193,12 +199,19 @@ pub fn render_markdown(
             }
         }
 
-        if opts.sections.stills {
-            let still = out_dir.join(format!("{base}-ch{i:02}.png"));
+        if opts.sections.stills && seg.has_chapter {
+            // Stills are numbered by chapter event, not by segment.
+            let still = out_dir.join(format!("{base}-ch{chapter_no:02}.png"));
             if still.exists() {
-                writeln!(md, "![Chapter {} still]({}-ch{i:02}.png)", i + 1, base)?;
+                writeln!(
+                    md,
+                    "![Chapter {} still]({}-ch{chapter_no:02}.png)",
+                    chapter_no + 1,
+                    base
+                )?;
                 writeln!(md)?;
             }
+            chapter_no += 1;
         }
     }
 
@@ -271,22 +284,38 @@ pub fn render_markdown(
 /// command is the command line followed by what it printed. Output after
 /// the last marker stays in the last section.
 fn build_segments(events: &[Event], parsed: &sdoc_core::ParsedCast) -> Vec<Segment> {
-    let mut heads: Vec<(u64, String, Option<String>, Option<i32>)> = Vec::new();
+    // (at_ms, title, command, exit code, started by a chapter event)
+    struct Head {
+        at_ms: u64,
+        title: String,
+        command: Option<String>,
+        exit_code: Option<i32>,
+        is_chapter: bool,
+    }
+    let mut heads: Vec<Head> = Vec::new();
     for e in events {
         match e {
-            Event::Chapter { at_ms, title, .. } => {
-                heads.push((*at_ms, title.clone(), None, None));
-            }
-            Event::Command { at_ms, command, exit_code, .. } => {
-                heads.push((*at_ms, command.clone(), Some(command.clone()), Some(*exit_code)));
-            }
+            Event::Chapter { at_ms, title, .. } => heads.push(Head {
+                at_ms: *at_ms,
+                title: title.clone(),
+                command: None,
+                exit_code: None,
+                is_chapter: true,
+            }),
+            Event::Command { at_ms, command, exit_code, .. } => heads.push(Head {
+                at_ms: *at_ms,
+                title: command.clone(),
+                command: Some(command.clone()),
+                exit_code: Some(*exit_code),
+                is_chapter: false,
+            }),
             _ => {}
         }
     }
-    heads.sort_by_key(|h| h.0);
+    heads.sort_by_key(|h| h.at_ms);
 
     let mut segs: Vec<Segment> = Vec::new();
-    for (at_ms, title, command, exit_code) in heads {
+    for Head { at_ms, title, command, exit_code, is_chapter } in heads {
         // A chapter and its command share a timestamp: one segment.
         if let Some(last) = segs.last_mut()
             && last.at_ms == at_ms
@@ -297,6 +326,7 @@ fn build_segments(events: &[Event], parsed: &sdoc_core::ParsedCast) -> Vec<Segme
                 last.command = command;
                 last.exit_code = exit_code;
             }
+            last.has_chapter = last.has_chapter || is_chapter;
             continue;
         }
         segs.push(Segment {
@@ -306,6 +336,7 @@ fn build_segments(events: &[Event], parsed: &sdoc_core::ParsedCast) -> Vec<Segme
             exit_code,
             output: String::new(),
             notes: Vec::new(),
+            has_chapter: is_chapter,
         });
     }
 
@@ -324,6 +355,7 @@ fn build_segments(events: &[Event], parsed: &sdoc_core::ParsedCast) -> Vec<Segme
             exit_code: None,
             output: String::new(),
             notes: Vec::new(),
+            has_chapter: false,
         });
     }
     for (at_ms, data) in outputs {
@@ -333,15 +365,33 @@ fn build_segments(events: &[Event], parsed: &sdoc_core::ParsedCast) -> Vec<Segme
             seg.output.push_str(&data);
         }
     }
-    // Bookmarks annotate the segment they fall in.
-    for e in events {
-        if let Event::Bookmark { at_ms, title } = e
-            && !segs.is_empty()
-        {
-            let idx = segs.partition_point(|seg| seg.at_ms < *at_ms);
-            let idx = idx.min(segs.len() - 1);
-            segs[idx].notes.push(title.clone());
+    // Bookmarks annotate the segment they fall in (and a bookmark-only
+    // session still gets a segment, so they are not dropped).
+    let bookmarks: Vec<(u64, String)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Bookmark { at_ms, title } => Some((*at_ms, title.clone())),
+            _ => None,
+        })
+        .collect();
+    if segs.is_empty() && !bookmarks.is_empty() {
+        segs.push(Segment {
+            at_ms: 0,
+            title: "Bookmarks".into(),
+            command: None,
+            exit_code: None,
+            output: String::new(),
+            notes: Vec::new(),
+            has_chapter: false,
+        });
+    }
+    for (at_ms, title) in bookmarks {
+        if segs.is_empty() {
+            break;
         }
+        let idx = segs.partition_point(|seg| seg.at_ms < at_ms);
+        let idx = idx.min(segs.len() - 1);
+        segs[idx].notes.push(title);
     }
     segs
 }

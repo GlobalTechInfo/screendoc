@@ -216,6 +216,19 @@ pub fn redact_session_rules(session: &Session, rules: &[CompiledRule]) -> Result
     summary.files_inspected.push("meta.json".into());
     let mut meta = session.read_meta()?;
     let mut meta_changed = false;
+    // Git names are free text too (a branch can carry a ticket or a token).
+    if let Some(mut g) = meta.git.take() {
+        for t in [&mut g.repo, &mut g.branch] {
+            let (masked, counts) = mask_rules(t, rules);
+            summary.meta_replacements += total_of(&counts);
+            add_by_rule(&mut summary.by_rule, &counts);
+            if masked != *t {
+                *t = masked;
+                meta_changed = true;
+            }
+        }
+        meta.git = Some(g);
+    }
     for t in [&mut meta.title, &mut meta.group, &mut meta.cwd].into_iter().flatten() {
         let (masked, counts) = mask_rules(t, rules);
         summary.meta_replacements += total_of(&counts);
@@ -228,6 +241,9 @@ pub fn redact_session_rules(session: &Session, rules: &[CompiledRule]) -> Result
     if meta_changed {
         session.save_meta(&meta)?;
     }
+    // Recovery backups hold pre-redaction copies: remove them, or the
+    // "redacted" data would still be on disk (this is the point of redaction).
+    session.clear_recovery_backups()?;
 
     Ok(summary)
 }

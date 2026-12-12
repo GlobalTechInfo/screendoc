@@ -115,7 +115,8 @@ pub fn analyze(session: &Session, opts: &AnalyticsOptions) -> Result<Analytics> 
         match serde_json::from_str::<Event>(line) {
             Ok(Event::Command { at_ms, exit_code, command, .. }) => {
                 commands += 1;
-                if exit_code != 0 {
+                // -1 means "unknown", which is not a failure.
+                if exit_code > 0 {
                     failed += 1;
                 }
                 *exit_codes.entry(exit_code).or_default() += 1;

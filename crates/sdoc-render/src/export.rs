@@ -40,6 +40,8 @@ pub struct SessionView<'a> {
     pub cast_text: String,
     /// The parsed cast.
     pub cast: ParsedCast,
+    /// Event-log lines that were not valid JSON and were skipped.
+    pub skipped_events: usize,
 }
 
 impl<'a> SessionView<'a> {
@@ -47,13 +49,21 @@ impl<'a> SessionView<'a> {
     pub fn load(session: &'a Session) -> Result<Self> {
         let meta = session.read_meta().context("read session metadata")?;
         let events_text = session.read_events_text().context("read events")?;
+        let mut skipped_events = 0usize;
         let events: Vec<Event> = events_text
             .lines()
-            .filter_map(|l| serde_json::from_str::<Event>(l.trim()).ok())
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| match serde_json::from_str::<Event>(l.trim()) {
+                Ok(e) => Some(e),
+                Err(_) => {
+                    skipped_events += 1;
+                    None
+                }
+            })
             .collect();
         let cast_text = session.read_cast_text().context("read cast")?;
         let cast = sdoc_core::parse_cast_text(&cast_text).unwrap_or_default();
-        Ok(Self { session, meta, events, cast_text, cast })
+        Ok(Self { session, meta, events, cast_text, cast, skipped_events })
     }
 
     /// The stem used in artifact names (the id, sanitized).
@@ -383,8 +393,10 @@ fn export_json(
         .iter()
         .map(|e| serde_json::json!([e.t, e.ty, mask(&e.data, red),]))
         .collect();
+    // Metadata is text too: title/group/cwd/Git names go through the policy.
+    let meta = mask_value(&serde_json::to_value(&view.meta)?, &mask, red)?;
     let doc = serde_json::json!({
-        "session": serde_json::to_value(&view.meta)?,
+        "session": meta,
         "schema_version": view.meta.schema_version(),
         "events": events,
         "cast": {

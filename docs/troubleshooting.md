@@ -49,7 +49,7 @@ native shell is used instead).
 - **Colors missing in reports:** `NO_COLOR` disables color by design.
 - **`--tmux` says it is not inside tmux:** run it inside a tmux client, or
   pass a target: `screendoc record --tmux main:0`.
-- **`screendoc stop <id>` does nothing:** the session may already be
+- **`screendoc stop --session <id>` does nothing:** the session may already be
   finalized (`screendoc list` shows the state); stop only finalizes a live
   one.
 - **Windows:** `record` uses the native shell; `--tmux` needs WSL.
@@ -68,7 +68,10 @@ native shell is used instead).
 
 ## Corrupt or interrupted sessions
 
-- `screendoc list` flags sessions that did not finalize.
+- `screendoc list` flags sessions that did not finalize. A crash or
+  forced kill leaves the session in `recording`/`finalizing` (it is never
+  shown as finalized); `screendoc recover` lists it, and repairs it with
+  `--force` after you confirmed no recorder is still running.
 - `screendoc recover` lists them; `screendoc recover <id> --dry-run` shows
   what would be repaired; `screendoc recover <id>` repairs with a backup
   and never invents output.

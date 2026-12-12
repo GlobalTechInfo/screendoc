@@ -1413,8 +1413,9 @@ fn recover_command_repairs_interrupted_session() {
     // Dry run changes nothing.
     assert_eq!(run_cli(&["screendoc", "recover", &id, "--dry-run"]), 0);
     assert!(std::fs::read_to_string(session.events_path()).unwrap().contains("at_m"));
-    // Real run repairs it.
+    // A possibly live session needs --force for the real repair.
     assert_eq!(run_cli(&["screendoc", "recover", &id]), 0);
+    assert_eq!(run_cli(&["screendoc", "recover", &id, "--force"]), 0);
     let reopened = sdoc_core::Session::open(&id).expect("open");
     assert!(reopened.read_events().is_ok(), "event log must be readable again");
     assert_eq!(reopened.read_meta().unwrap().state(), sdoc_core::Lifecycle::Interrupted);

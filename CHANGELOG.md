@@ -40,11 +40,12 @@ engineering roadmap.
 
 ### Changed
 
-- `record` propagates the recorded command's exit code (CI-safe);
-  interrupted recordings print a warning and exit 130.
+- Wrapper-mode `record` propagates the recorded command's exit code
+  (CI-safe); interrupted recordings print a warning and exit 130.
 - SIGTERM and SIGHUP now finalize a recording in order, like Ctrl-C.
 - Session and key creation are atomic and owner-only from the first byte;
-  metadata and redaction rewrites are atomic (temp file + rename).
+  each metadata, marker and redaction file rewrite is atomic (temp file +
+  rename).
 - The web player gained an interactive timeline, search, copy-command
   controls and accessibility improvements.
 

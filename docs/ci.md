@@ -28,7 +28,7 @@ run), so the CI job reflects the real outcome while the report is kept.
 
 ## GitHub Actions
 
-See [`examples/ci/github-actions.yml`](../examples/ci/github-actions.yml):
+See [`examples/ci/github-actions.yml`](https://github.com/GlobalTechInfo/screendoc/blob/main/examples/ci/github-actions.yml):
 install with `cargo install --path . --locked` (or download a release
 binary), run the script, then upload `artifacts/` with
 `actions/upload-artifact` using `if: always()` so a failed run keeps its
@@ -36,14 +36,15 @@ report.
 
 ## GitLab CI
 
-See [`examples/ci/gitlab-ci.yml`](../examples/ci/gitlab-ci.yml): the same
+See [`examples/ci/gitlab-ci.yml`](https://github.com/GlobalTechInfo/screendoc/blob/main/examples/ci/gitlab-ci.yml): the same
 script inside `script:`, with `artifacts: when: always`.
 
 ## Other CI systems
 
-Any runner with a POSIX shell works: run `ci-record.sh` and archive the
-output directory with the provider's artifact mechanism (Jenkins
-`archiveArtifacts`, Buildkite artifacts, CircleCI `store_artifacts`, …).
+Any runner with `bash` (the script uses arrays) works: run
+`ci-record.sh` and archive the output directory with the provider's
+artifact mechanism (Jenkins `archiveArtifacts`, Buildkite artifacts,
+CircleCI `store_artifacts`, …).
 For a single step you can also call screendoc directly:
 
 ```sh

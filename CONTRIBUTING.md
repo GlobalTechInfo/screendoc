@@ -33,7 +33,7 @@ Fuzzing (optional, nightly + cargo-fuzz):
 ```sh
 rustup toolchain install nightly
 cargo +nightly install cargo-fuzz
-cargo +nightly fuzz run marker|cast|redact|enc
+for t in marker cast redact enc; do cargo +nightly fuzz run "$t"; done
 ```
 
 ## Rules of the house

@@ -118,8 +118,8 @@ CodeQL and gitleaks run in separate workflows.
 
 ## Contributing
 
-See [CONTRIBUTING.md](../CONTRIBUTING.md) for the rules of the house
+See [CONTRIBUTING.md](https://github.com/GlobalTechInfo/screendoc/blob/main/CONTRIBUTING.md) for the rules of the house
 (pinned dependencies, no new lints or `#[allow]`, a test for every
 behavior, adversarial tests for security-sensitive code) and the PR
-workflow. Security reports go through [SECURITY.md](../SECURITY.md), not
+workflow. Security reports go through [SECURITY.md](https://github.com/GlobalTechInfo/screendoc/blob/main/SECURITY.md), not
 public issues.

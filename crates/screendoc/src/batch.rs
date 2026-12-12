@@ -83,9 +83,32 @@ pub fn session_out_dir(root: &Path, template: &str, meta: &Meta) -> Result<PathB
             }
         }
     }
-    let dir = root.join(rel);
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("create output directory {}", dir.display()))?;
+    // The destination itself is the user's choice: create it (following
+    // its own symlinks is fine). Only the template part below is guarded.
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("create destination {}", root.display()))?;
+    // Create one component at a time, refusing symlinks: create_dir_all
+    // would happily follow a symlinked component out of the destination.
+    let mut dir = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(c) => dir.push(c),
+            Component::CurDir => continue,
+            _ => unreachable!("rejected above"),
+        }
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.file_type().is_symlink() => {
+                anyhow::bail!("output path {} contains a symlink", dir.display());
+            }
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => anyhow::bail!("output path {} exists and is not a directory", dir.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&dir)
+                    .with_context(|| format!("create output directory {}", dir.display()))?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     // Defense in depth: resolve symlinks and confirm containment.
     let root_c = std::fs::canonicalize(root)
         .with_context(|| format!("resolve destination {}", root.display()))?;
@@ -101,11 +124,15 @@ pub fn session_out_dir(root: &Path, template: &str, meta: &Meta) -> Result<PathB
     Ok(dir)
 }
 
+/// A change stamp for one session: its duration plus the modification
+/// time and size of every file an export reads.
+type Stamp = (Option<u64>, Vec<(Option<SystemTime>, u64)>);
+
 /// Tracks what a watch loop already exported, so unchanged sessions are
 /// not re-exported.
 #[derive(Debug, Default)]
 pub struct WatchState {
-    seen: BTreeMap<String, (Option<u64>, Option<SystemTime>)>,
+    seen: BTreeMap<String, Stamp>,
 }
 
 impl WatchState {
@@ -118,11 +145,15 @@ impl WatchState {
     /// mark it as handled). A session is considered changed when its
     /// duration or its `meta.json` modification time changes.
     pub fn should_export(&mut self, meta: &Meta) -> bool {
-        let mtime =
-            std::fs::metadata(sdoc_core::session::sessions_dir().join(&meta.id).join("meta.json"))
-                .and_then(|m| m.modified())
-                .ok();
-        let stamp = (meta.duration_ms, mtime);
+        let dir = sdoc_core::session::sessions_dir().join(&meta.id);
+        let files = ["meta.json", "events.jsonl", "markers.jsonl", "raw.cast"]
+            .iter()
+            .map(|f| {
+                let m = std::fs::metadata(dir.join(f));
+                (m.as_ref().ok().and_then(|m| m.modified().ok()), m.map(|m| m.len()).unwrap_or(0))
+            })
+            .collect();
+        let stamp = (meta.duration_ms, files);
         match self.seen.get(&meta.id) {
             Some(prev) if *prev == stamp => false,
             _ => {
@@ -130,6 +161,11 @@ impl WatchState {
                 true
             }
         }
+    }
+
+    /// Forget a session so the next poll retries it (after a failed export).
+    pub fn mark_failed(&mut self, id: &str) {
+        self.seen.remove(id);
     }
 }
 

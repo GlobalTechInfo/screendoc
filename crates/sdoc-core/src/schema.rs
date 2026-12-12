@@ -83,6 +83,11 @@ pub fn validate_session(session: &Session) -> Result<Vec<SchemaIssue>> {
         match serde_json::from_str::<Event>(line) {
             Ok(Event::Unknown) => {}
             Ok(ev) => {
+                // Bookmarks can be added at any earlier time after the fact,
+                // so they are exempt from the append-order check.
+                if matches!(ev, Event::Bookmark { .. }) {
+                    continue;
+                }
                 let at = ev.at_ms();
                 if at < last_at {
                     issues.push(SchemaIssue {

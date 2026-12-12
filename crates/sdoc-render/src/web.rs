@@ -30,6 +30,7 @@ pub fn render_web_view(view: &crate::export::SessionView, out_dir: &Path) -> Res
         "castText": view.cast_text,
         "events": serde_json::to_value(&view.events).context("serialize events")?,
         "meta": serde_json::to_value(&view.meta).context("serialize meta")?,
+        "skippedEvents": view.skipped_events,
     });
     // The payload is inlined into a <script> block; a literal `<` could end
     // the block early if a cast payload contains `</script>` — JSON has no

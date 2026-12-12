@@ -106,6 +106,9 @@ pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<Insp
             && let Some(text) = arr[2].as_str()
         {
             scan_text(&mut findings, rules, "raw.cast", "output", n + 1, text);
+        } else if !trimmed.is_empty() && !trimmed.starts_with('{') {
+            // A malformed line is still text that could hold a secret.
+            scan_text(&mut findings, rules, "raw.cast", "unparsed", n + 1, trimmed);
         }
     }
 
@@ -120,6 +123,8 @@ pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<Insp
                     scan_text(&mut findings, rules, "events.jsonl", field, n + 1, text);
                 }
             }
+        } else if !line.trim().is_empty() {
+            scan_text(&mut findings, rules, "events.jsonl", "unparsed", n + 1, line.trim());
         }
     }
 
@@ -134,6 +139,8 @@ pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<Insp
                     scan_text(&mut findings, rules, "markers.jsonl", field, n + 1, text);
                 }
             }
+        } else if !line.trim().is_empty() {
+            scan_text(&mut findings, rules, "markers.jsonl", "unparsed", n + 1, line.trim());
         }
     }
 
@@ -143,6 +150,10 @@ pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<Insp
         if let Some(text) = value {
             scan_text(&mut findings, rules, "meta.json", field, 1, text);
         }
+    }
+    if let Some(g) = &meta.git {
+        scan_text(&mut findings, rules, "meta.json", "git.repo", 1, &g.repo);
+        scan_text(&mut findings, rules, "meta.json", "git.branch", 1, &g.branch);
     }
 
     Ok(InspectReport {
@@ -187,6 +198,9 @@ fn masked_preview(
     rules: &[CompiledRule],
 ) -> String {
     const CTX: usize = 30;
+    // Mask the whole token around the match: a rule that matched only part
+    // of a credential must not leave the rest visible in the context.
+    let (start, end) = expand_token(text, start, end);
     let before_start = text[..start].char_indices().rev().nth(CTX - 1).map(|(i, _)| i).unwrap_or(0);
     let after_end = text[end..].char_indices().nth(CTX).map(|(i, _)| end + i).unwrap_or(text.len());
     let (before, _) = mask_rules(&text[before_start..start], rules);
@@ -194,6 +208,26 @@ fn masked_preview(
     let lead = if before_start > 0 { "…" } else { "" };
     let trail = if after_end < text.len() { "…" } else { "" };
     format!("{lead}{before}[{rule}]{after}{trail}")
+}
+
+/// Widen `[start, end)` to the surrounding non-whitespace token.
+fn expand_token(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let mut s = start;
+    while s > 0 {
+        let prev = text[..s].chars().next_back().expect("s > 0 is a char boundary");
+        if prev.is_whitespace() {
+            break;
+        }
+        s -= prev.len_utf8();
+    }
+    let mut e = end;
+    for c in text[e..].chars() {
+        if c.is_whitespace() {
+            break;
+        }
+        e += c.len_utf8();
+    }
+    (s, e)
 }
 
 #[cfg(test)]

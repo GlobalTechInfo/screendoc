@@ -197,8 +197,8 @@ pub enum Command {
 
     /// Render derived artifacts (GIF / MP4 / WebM / AV1 / cast / stills / web).
     Render {
-        /// The session id.
-        id: String,
+        /// The session id (not needed with --list-exporters).
+        id: Option<String>,
         /// What to export (default: GIF + MP4 + cast).
         #[command(flatten)]
         export: ExportArgs,
@@ -445,6 +445,7 @@ pub enum Command {
 
     /// Validate a session's stored files against the documented schema.
     ///
+    /// Reads (and therefore decrypts) the session's content to check it.
     /// Exit codes: 0 = valid, 1 = issues found, 2 = the session cannot be read.
     Validate {
         /// The session id.
@@ -463,6 +464,9 @@ pub enum Command {
         /// Report what would be done without changing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Repair even a session that may still be recording.
+        #[arg(long)]
+        force: bool,
         /// Print a machine-readable report.
         #[arg(long)]
         json: bool,

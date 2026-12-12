@@ -37,7 +37,7 @@ pub fn execute(cli: &Cli) -> Result<i32> {
             stats(id, *json, interval.as_deref(), idle_threshold.as_deref())
         }
         Command::Render { id, export, list_exporters, out } => {
-            render(id, RenderFlags::from_export(export, *list_exporters), out)
+            render(id.as_deref(), RenderFlags::from_export(export, *list_exporters), out)
         }
         Command::Diff { a, b, output, ignore_volatile, secrets, json } => {
             diff(a, b, *output, *ignore_volatile, secrets.as_deref(), *json)
@@ -83,7 +83,9 @@ pub fn execute(cli: &Cli) -> Result<i32> {
             inspect(id, !*no_secret, rules.as_deref(), pattern.as_deref(), *apply, *yes, *json)
         }
         Command::Validate { id, json } => validate(id, *json),
-        Command::Recover { id, dry_run, json } => recover(id.as_deref(), *dry_run, *json),
+        Command::Recover { id, dry_run, force, json } => {
+            recover(id.as_deref(), *dry_run, *force, *json)
+        }
         Command::Config { action } => match action {
             crate::cli::ConfigAction::Show => config_show(),
             crate::cli::ConfigAction::Get { key } => config_get(key),
@@ -432,7 +434,14 @@ fn bookmark(title: &str, session: &Option<String>, at: &Option<String>) -> Resul
     let meta = sess.read_meta()?;
     let at_ms = match at {
         Some(a) => parse_at(a)?,
-        None => now_unix_ms().saturating_sub(meta.started_unix_ms),
+        None => {
+            // Implicit time: now, clamped to a finished session's end.
+            let elapsed = now_unix_ms().saturating_sub(meta.started_unix_ms);
+            match meta.duration_ms {
+                Some(dur) => elapsed.min(dur),
+                None => elapsed,
+            }
+        }
     };
     if let Some(dur) = meta.duration_ms
         && at_ms > dur
@@ -461,7 +470,10 @@ fn parse_at(s: &str) -> Result<u64> {
         if sec >= 60 {
             anyhow::bail!("seconds must be < 60 in `{s}`");
         }
-        return Ok(m * 60_000 + sec * 1000);
+        return m
+            .checked_mul(60_000)
+            .and_then(|ms| ms.checked_add(sec * 1000))
+            .with_context(|| format!("time `{s}` is too large"));
     }
     parse_duration(s)
 }
@@ -600,11 +612,12 @@ impl RenderFlags {
 }
 
 /// `screendoc render <id>` — produce derived artifacts.
-fn render(id: &str, flags: RenderFlags, out: &Path) -> Result<i32> {
+fn render(id: Option<&str>, flags: RenderFlags, out: &Path) -> Result<i32> {
     if flags.list_exporters {
         print!("{}", sdoc_render::capabilities_table());
         return Ok(0);
     }
+    let id = id.ok_or_else(|| anyhow::anyhow!("a session id is required"))?;
 
     let session = Session::open(id)?;
     let cfg = Config::load();
@@ -809,6 +822,9 @@ fn export_batch(
                     let artifacts: Vec<String> =
                         report.artifacts.iter().map(|a| a.path.display().to_string()).collect();
                     if let Some(e) = report.error() {
+                        if watch {
+                            watch_state.mark_failed(&meta.id);
+                        }
                         failed.push(
                             serde_json::json!({"session": meta.id, "error": format!("{e:#}")}),
                         );
@@ -822,6 +838,9 @@ fn export_batch(
                     }
                 }
                 Err(e) => {
+                    if watch {
+                        watch_state.mark_failed(&meta.id);
+                    }
                     failed.push(serde_json::json!({"session": meta.id, "error": format!("{e:#}")}));
                 }
             }
@@ -1587,10 +1606,18 @@ fn inspect(
         } else {
             println!("{} {} finding(s).", "✗".red().bold(), report.findings.len());
             if !applied {
-                println!(
-                    "  apply with: {}",
-                    format!("screendoc inspect {id} --apply --yes").yellow()
-                );
+                let mut cmd = format!("screendoc inspect {id}");
+                if !secret {
+                    cmd.push_str(" --no-secret");
+                }
+                if let Some(f) = rules_file {
+                    cmd.push_str(&format!(" --rules {}", f.display()));
+                }
+                if let Some(p) = pattern {
+                    cmd.push_str(&format!(" --pattern '{p}'"));
+                }
+                cmd.push_str(" --apply --yes");
+                println!("  apply with: {}", cmd.yellow());
             }
         }
         for l in &report.limitations {
@@ -1605,7 +1632,7 @@ fn inspect(
 /// Without an id: list sessions needing recovery. With an id: validate every
 /// content file, back up and repair what is safely interpretable, and correct
 /// the lifecycle state. Never fabricates data.
-fn recover(id: Option<&str>, dry_run: bool, json: bool) -> Result<i32> {
+fn recover(id: Option<&str>, dry_run: bool, force: bool, json: bool) -> Result<i32> {
     let Some(id) = id else {
         let needing: Vec<Meta> =
             Session::list()?.into_iter().filter(|m| m.state().needs_recovery()).collect();
@@ -1622,7 +1649,7 @@ fn recover(id: Option<&str>, dry_run: bool, json: bool) -> Result<i32> {
         return Ok(0);
     };
     let session = Session::open(id)?;
-    let report = session.recover(dry_run)?;
+    let report = session.recover(dry_run, force)?;
     if json {
         let files: Vec<serde_json::Value> = report
             .files
@@ -1665,7 +1692,9 @@ fn recover(id: Option<&str>, dry_run: bool, json: bool) -> Result<i32> {
     if dry_run && report.changed() {
         println!("{}", "dry run: nothing was changed.".dimmed());
     }
-    Ok(0)
+    // A corrupt file that was left untouched is still a problem.
+    let corrupt = report.files.iter().any(|f| f.action == sdoc_core::RecoveryAction::Corrupt);
+    Ok(if corrupt { 1 } else { 0 })
 }
 
 /// `screendoc list`.
@@ -1848,6 +1877,10 @@ fn doctor(json: bool) -> Result<i32> {
         .map(|m| format!("{} ({})", m.id, m.state()))
         .collect();
     let storage = sdoc_core::session::audit_storage();
+    // A store that cannot be read is not a pass; audit_storage returns no
+    // findings both for "clean" and "inaccessible", so check separately.
+    let store_readable =
+        std::fs::read_dir(sdoc_core::session::data_root()).map(|_| true).unwrap_or(false);
     if json {
         println!(
             "{}",
@@ -1889,7 +1922,13 @@ fn doctor(json: bool) -> Result<i32> {
             println!("  {n}: run `screendoc recover <id>` after reviewing it");
         }
     }
-    if storage.is_empty() {
+    if !store_readable {
+        print_check("storage permissions", false);
+        println!(
+            "  {}: the session store cannot be inspected (permissions?)",
+            sdoc_core::session::data_root().display()
+        );
+    } else if storage.is_empty() {
         print_check("storage permissions", true);
     } else {
         print_check("storage permissions", false);

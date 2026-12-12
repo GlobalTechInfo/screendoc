@@ -54,7 +54,7 @@ for f in md_files:
     p = os.path.join(docs, f)
     for lineno, line in enumerate(read(p).splitlines(), 1):
         for target in link_re.findall(line):
-            if re.match(r'^[a-z]+:', target) or target.startswith('#') or target.startswith('mailto:'):
+            if re.match(r'^[a-z]+:', target) or target.startswith('mailto:'):
                 continue
             path, _, frag = target.partition('#')
             resolved = os.path.normpath(os.path.join(docs, path)) if path else os.path.normpath(p)
@@ -83,13 +83,14 @@ for lineno, line in enumerate(html.splitlines(), 1):
 for f in md_files:
     if f == "LICENSES.md":
         continue
-    if f'"{f}"' not in html:
+    # A real link, not just the file name quoted somewhere.
+    if f'href="{f}"' not in html and f'href="./{f}"' not in html:
         problems.append(f"{rel(index)}: docs/{f} is not linked from the site navigation")
 
 # 3. The site states the version it describes, and it matches Cargo.toml.
 m = re.search(r'^version = "([^"]+)"', read(os.path.join(root, "Cargo.toml")), re.M)
 version = m.group(1) if m else None
-if version and f"screendoc v{version}" not in html:
+if version and not re.search(r'screendoc v' + re.escape(version) + r'(?![0-9.])', html):
     problems.append(
         f"{rel(index)}: does not state the current version (expected 'screendoc v{version}')"
     )

@@ -5,7 +5,12 @@
 # below is reviewed and narrow: it matches a known fixture, not a
 # directory or a generic pattern.
 #
-# Run locally: gitleaks detect --source . (or `gitleaks git`)
+# Run locally: gitleaks detect --source . (or `gitleaks git`).
+#
+# Residual risk: a path allowlist would also hide a *real* credential
+# committed to an allowed file. These files are test-only and reviewed;
+# keep the list minimal, and prefer a value-based allowlist when the
+# scanner version supports it.
 title = "screendoc"
 [extend]
 useDefault = true

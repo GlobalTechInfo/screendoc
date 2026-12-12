@@ -3,4 +3,5 @@
 {"e":"chapter","at_ms":120,"title":"cargo test","source":"auto"}
 {"e":"resize","at_ms":400,"size":{"cols":120,"rows":30}}
 {"e":"chapter","at_ms":900,"title":"manual note","source":"manual"}
+{"e":"bookmark","at_ms":950,"title":"look here"}
 {"e":"session_end","at_ms":1000,"reason":"exit 0"}

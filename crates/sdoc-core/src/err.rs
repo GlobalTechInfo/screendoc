@@ -77,12 +77,16 @@ mod tests {
         assert!(!is_storage_full(&CoreError::Other("unrelated".into())));
     }
 
-    /// A real ENOSPC: writing to `/dev/full` always fails that way.
+    /// A real ENOSPC: writing to `/dev/full` always fails that way
+    /// (skipped where the device does not exist).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_real_full_disk_maps_to_storage_full() {
         use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/full") else {
+            eprintln!("SKIP: /dev/full is not available");
+            return;
+        };
         let e = f.write_all(b"x").unwrap_err();
         assert!(is_storage_full(&e), "expected ENOSPC to map to StorageFull, got {e:?}");
     }

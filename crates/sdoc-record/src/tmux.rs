@@ -112,7 +112,9 @@ pub fn start(target: Option<&str>, encrypt: bool) -> Result<TmuxRecorder> {
         video: true,
         pane_target: Some(resolved.clone()),
         duration_ms: None,
-        title: Some(format!("tmux {resolved}")),
+        // The pane target is already in `pane_target`; for encrypted
+        // sessions the title stays out of the plaintext metadata.
+        title: if encrypt { None } else { Some(format!("tmux {resolved}")) },
         group: None,
         event_schema: None,
         git: sdoc_core::git::capture(None),

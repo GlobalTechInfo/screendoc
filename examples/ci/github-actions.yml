@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install screendoc
-        run: cargo install --path . --locked
+        run: cargo install --path crates/screendoc --locked
 
       - name: Record the build and tests
         run: |

@@ -2,7 +2,7 @@
 
 ## Where release notes live
 
-[`CHANGELOG.md`](../CHANGELOG.md) is the canonical, human-readable release
+[`CHANGELOG.md`](https://github.com/GlobalTechInfo/screendoc/blob/main/CHANGELOG.md) is the canonical, human-readable release
 notes file, following [Keep a Changelog](https://keepachangelog.com/) and
 Semantic Versioning. Every release has an entry; the GitHub release page
 mirrors it.
@@ -59,7 +59,7 @@ Each entry covers:
 
 ## Security fixes
 
-Security issues are disclosed privately first ([SECURITY.md](../SECURITY.md)).
+Security issues are disclosed privately first ([SECURITY.md](https://github.com/GlobalTechInfo/screendoc/blob/main/SECURITY.md)).
 A security release describes impact and remediation without publishing
 exploit details, and credits the reporter unless they prefer otherwise.
 

@@ -158,7 +158,7 @@ const MAX_DIFF_CELLS: usize = 4_000_000;
 
 /// Compare two sessions.
 pub fn compare(a: &Session, b: &Session, opts: &CompareOptions) -> Result<Comparison> {
-    let red = RedactionSummary::new(opts.secrets);
+    let mut red = RedactionSummary::new(opts.secrets);
     let mask = |t: &str, red: &mut RedactionSummary| apply_secret_policy(t, opts.secrets, red);
 
     let cmds_a = command_list(a)?;
@@ -173,8 +173,10 @@ pub fn compare(a: &Session, b: &Session, opts: &CompareOptions) -> Result<Compar
     for line in cmd_diff {
         match line.tag {
             DiffTag::Same => commands.common += 1,
-            DiffTag::OnlyA => commands.only_a.push(line.text),
-            DiffTag::OnlyB => commands.only_b.push(line.text),
+            // Command text can carry secrets: it goes through the policy
+            // exactly like output lines.
+            DiffTag::OnlyA => commands.only_a.push(mask(&line.text, &mut red)),
+            DiffTag::OnlyB => commands.only_b.push(mask(&line.text, &mut red)),
         }
     }
 
@@ -244,12 +246,21 @@ fn command_list(s: &Session) -> Result<Vec<String>> {
 fn output_lines(s: &Session) -> Result<Vec<String>> {
     let cast = s.read_cast_text()?;
     let parsed = crate::cast_read::parse_cast_text(&cast).unwrap_or_default();
-    Ok(parsed
-        .events
-        .iter()
-        .filter(|e| e.ty == "o" || e.ty == "i")
-        .flat_map(|e| e.data.split('\n').map(str::to_string).collect::<Vec<_>>())
-        .collect())
+    // Output arrives in arbitrary chunks: a logical line can span several
+    // cast events, so buffer until a newline instead of comparing chunks.
+    let mut lines = Vec::new();
+    let mut pending = String::new();
+    for e in parsed.events.iter().filter(|e| e.ty == "o" || e.ty == "i") {
+        pending.push_str(&e.data);
+        while let Some(i) = pending.find('\n') {
+            let line: String = pending.drain(..=i).collect();
+            lines.push(line.trim_end_matches(['\r', '\n']).to_string());
+        }
+    }
+    if !pending.is_empty() {
+        lines.push(pending);
+    }
+    Ok(lines)
 }
 
 fn read_events(s: &Session) -> Result<Vec<Event>> {
@@ -430,7 +441,7 @@ mod tests {
         let opts = CompareOptions { compare_output: true, ..Default::default() };
         let c = compare(&a, &b, &opts)?;
         assert!(c.identical(), "{:?}", c.output);
-        assert_eq!(c.output_summary.same, 2, "the text line and the trailing empty line");
+        assert_eq!(c.output_summary.same, 1, "one logical line on each side");
         a.remove()?;
         b.remove()?;
         Ok(())

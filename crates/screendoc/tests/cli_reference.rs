@@ -60,15 +60,17 @@ fn render_command(cmd: &mut clap::Command, path: &str, level: usize, out: &mut S
             }
             let mut long = a.get_long().map(|l| format!("--{l}")).unwrap_or_default();
             if a.get_action().takes_values() {
+                let optional = a.get_num_args().is_some_and(|n| n.min_values() == 0);
                 let vn = a
                     .get_value_names()
                     .and_then(|v| v.first())
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "VALUE".into());
+                let shown = if optional { format!("[{vn}]") } else { format!("<{vn}>") };
                 if !long.is_empty() {
-                    long.push_str(&format!(" <{vn}>"));
+                    long.push_str(&format!(" {shown}"));
                 } else if let Some(first) = names.first_mut() {
-                    *first = format!("{first} <{vn}>");
+                    *first = format!("{first} {shown}");
                 }
             }
             if !long.is_empty() {

@@ -142,6 +142,20 @@ impl SessionKey {
         Self::load_or_create_in(&Self::key_path())
     }
 
+    /// Load the key file without ever creating it.
+    ///
+    /// Reads and recovery use this: a missing key must be an error, not a
+    /// freshly generated key that hides a lost or misplaced original.
+    pub fn load_existing() -> Result<Self> {
+        match Self::read_existing(&Self::key_path())? {
+            Some(key) => Ok(key),
+            None => Err(CoreError::Decryption(format!(
+                "no key file at {}; encrypted sessions need the original key (there is no recovery without it)",
+                Self::key_path().display()
+            ))),
+        }
+    }
+
     /// [`Self::load_or_create`] for an explicit key path.
     fn load_or_create_in(path: &std::path::Path) -> Result<Self> {
         match Self::read_existing(path) {
@@ -391,10 +405,8 @@ pub struct RecordLog {
 impl RecordLog {
     /// Create a new, sealed (empty) log at `path`.
     pub fn create(path: &std::path::Path, key: SessionKey, kind: FileKind) -> Result<Self> {
-        let file =
-            fs::OpenOptions::new().write(true).create(true).truncate(true).open(path).map_err(
-                |e| CoreError::Other(format!("failed to create {}: {e}", path.display())),
-            )?;
+        // Keep the I/O error itself: callers detect "storage full" from it.
+        let file = fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
         let mut file_id = [0u8; 16];
         fill(&mut file_id).map_err(|e| CoreError::Other(format!("CSPRNG unavailable: {e}")))?;
         let mut log = Self {
@@ -614,6 +626,7 @@ impl SessionKey {
         let mut expected_seq = 1u64;
         let mut records = 0u64;
         let mut complete = false;
+        let mut saw_sealed = false;
         let mut stopped = None;
         while off < bytes.len() {
             if complete {
@@ -627,10 +640,19 @@ impl SessionKey {
                 off += 1;
                 match rec {
                     REC_SEALED if expected_seq == 1 && records == 0 => {
+                        if saw_sealed {
+                            return Err(CoreError::Decryption("duplicate sealed record".into()));
+                        }
                         let pt = open_record(&cipher, &bytes, &mut off, kind, &file_id, rec, None)?;
                         if !pt.is_empty() {
                             return Err(CoreError::Decryption("sealed record is not empty".into()));
                         }
+                        saw_sealed = true;
+                    }
+                    REC_DATA | REC_COMPLETE if !saw_sealed => {
+                        return Err(CoreError::Decryption(
+                            "log does not start with its sealed record".into(),
+                        ));
                     }
                     REC_DATA => {
                         let pt = open_record(
@@ -712,11 +734,15 @@ fn open_record(
             .try_into()
             .expect("4 bytes");
         *off += 4;
+        // Checked: a forged length must not overflow the offset on 32-bit.
+        let end = off
+            .checked_add(u32::from_le_bytes(len) as usize)
+            .ok_or_else(|| CoreError::Decryption("record length overflows".into()))?;
         payload = bytes
-            .get(*off..*off + u32::from_le_bytes(len) as usize)
+            .get(*off..end)
             .ok_or_else(|| CoreError::Decryption("truncated record".into()))?
             .to_vec();
-        *off += u32::from_le_bytes(len) as usize;
+        *off = end;
     } else {
         // SEALED: fixed 12-byte nonce + 16-byte tag, no plaintext.
         payload = bytes
