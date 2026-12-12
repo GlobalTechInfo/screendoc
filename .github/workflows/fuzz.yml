@@ -16,23 +16,27 @@ concurrency:
   group: fuzz-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
       # cargo-fuzz drives rustc with nightly-only flags (-Zsanitizer), so
       # nightly must be the toolchain cargo resolves to inside the fuzz
       # workspace; the stable default on the runner does not accept them.
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: nightly
           default: true
       - run: rustup component add rust-src
       # The nightly no longer ships the clang rustup component on x86_64
       # Linux; the runner image includes clang, and we ensure it anyway.
       - run: sudo apt-get install -y clang || true
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.8.2
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
       # UBSAN is not supported by rustc yet (rust-lang/rust#34755); the
@@ -49,7 +53,7 @@ jobs:
           done
       - name: Upload crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.0
         with:
           name: fuzz-crashes
           path: fuzz/artifacts/

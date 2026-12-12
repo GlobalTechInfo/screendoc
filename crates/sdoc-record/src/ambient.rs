@@ -46,6 +46,7 @@ pub fn on(opts: &OnOptions) -> Result<OnResult, CoreError> {
 
     let meta = Meta {
         id: new_session_id(),
+        lifecycle: None,
         started_unix_ms: now_unix_ms(),
         shell: Some(shell.clone()),
         cwd: None,
@@ -55,12 +56,20 @@ pub fn on(opts: &OnOptions) -> Result<OnResult, CoreError> {
         duration_ms: None,
         title: None,
         group: None,
+        event_schema: None,
+        git: sdoc_core::git::capture(None),
     };
     let session =
         if opts.encrypt { Session::create_encrypted(&meta)? } else { Session::create(&meta)? };
     session.set_active()?;
 
-    let eval = format!("eval \"$(screendoc hook-script {shell})\"");
+    // fish uses `(cmd)` (or `$(cmd)` only from 3.4) for command substitution;
+    // piping into `source` works on every supported fish.
+    let eval = if shell == "fish" {
+        "screendoc hook-script fish | source".to_string()
+    } else {
+        format!("eval \"$(screendoc hook-script {shell})\"")
+    };
     Ok(OnResult { session, shell, eval })
 }
 
@@ -100,7 +109,10 @@ pub fn off(id: Option<&str>) -> Result<OffSummary, CoreError> {
     if finalized.duration_ms.is_none() {
         finalized.duration_ms = Some(now_unix_ms().saturating_sub(started));
     }
-    session.save_meta(&finalized)?;
+    let guard = session.begin_finalize()?;
+    session.save_finalizing_meta(&finalized)?;
+    session.seal()?;
+    guard.commit()?;
     Session::clear_active(session.id())?;
 
     Ok(OffSummary { session, commands })

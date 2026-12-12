@@ -1,0 +1,29 @@
+# Gitleaks configuration.
+#
+# Uses the singular `[allowlist]` table: the gitleaks version pinned by the
+# CI action (8.24.3) ignores the newer global `[[allowlists]]` syntax.
+#
+# Fixture values are allowlisted by *value*, not by file, so a real
+# credential committed to a test file is still reported. Only two paths
+# are excluded: vendored upstream code and local build output (never
+# committed).
+title = "screendoc"
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic credentials in fixtures, the public PGP key, vendored code and build output"
+regexes = [
+  # Test fixtures (redact.rs, examples/02-chapters-redact.sh).
+  '''sk-abcdef1234567890''',
+  '''sk-abcdef1234''',
+  '''BEGIN RSA PRIVATE KEY''',
+  # PGP-KEY.asc is a *public* key: public material by design.
+  '''BEGIN PGP PUBLIC KEY BLOCK''',
+]
+paths = [
+  # Vendored third-party xterm.js bundle (upstream false positive).
+  '''crates/sdoc-render/static/xterm/''',
+  # Local build output: untracked and gitignored, never committed.
+  '''^target/''',
+]

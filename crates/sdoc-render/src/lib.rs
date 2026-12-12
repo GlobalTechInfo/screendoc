@@ -5,8 +5,12 @@
 //! events into derived artifacts: animated GIF/MP4 (via `ffmpeg`), an
 //! exported cast copy, and a browser-based live player.
 
+/// Reusable exporter architecture (one contract, static dispatch).
+pub mod export;
 /// Frame rasterization, cast parsing, and color palettes.
 pub mod frame;
+/// Markdown documentation exporter (deterministic, escaped, policy-aware).
+pub mod markdown;
 /// The local web player (axum server + embedded xterm.js).
 pub mod serve;
 /// GIF/MP4 video encoding and cast export.
@@ -14,7 +18,12 @@ pub mod video;
 /// Standalone (self-contained) web player export.
 pub mod web;
 
+pub use export::{
+    Artifact, Capabilities, ExportFailure, ExportOptions, ExportReport, Exporter, SessionView,
+    VideoExport, capabilities_table, export,
+};
 pub use frame::{ColorTheme, FrameOptions, OverlaySpec, Rasterizer};
+pub use markdown::{MarkdownExport, MarkdownOptions, MarkdownSections, render_markdown};
 pub use serve::{chapters, player_url};
 pub use video::{Codec, RenderRequest, Rendered, compress_idle};
 pub use web::render_web;

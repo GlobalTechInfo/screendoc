@@ -79,16 +79,23 @@ impl Drop for SuiteLock {
 /// Run a CLI subcommand and return the session it created (by diffing the
 /// session listing before/after, so parallel tests cannot collide).
 fn run_and_capture(argv: &[&str]) -> Session {
+    let (code, session) = run_and_capture_any(argv);
+    assert_eq!(code, 0, "CLI call failed: {argv:?}");
+    session
+}
+
+/// Like [`run_and_capture`] but tolerates any CLI exit code: for tests that
+/// record intentionally odd or failing commands and only inspect the result.
+fn run_and_capture_any(argv: &[&str]) -> (i32, Session) {
     let before: HashSet<String> =
         Session::list().expect("list before").into_iter().map(|m| m.id).collect();
     let code = run_cli(argv);
-    assert_eq!(code, 0, "CLI call failed: {argv:?}");
     let created = Session::list()
         .expect("list after")
         .into_iter()
         .find(|m| !before.contains(&m.id))
         .expect("a new session was created");
-    Session::open(&created.id).expect("open created session")
+    (code, Session::open(&created.id).expect("open created session"))
 }
 
 /// Remove sessions by id (test cleanup).
@@ -129,6 +136,7 @@ fn wrapper_record_then_render_cast() {
 
     let cast_text = std::fs::read_to_string(session.cast_path()).expect("cast exists");
     assert!(cast_text.contains("hello screendoc"));
+    assert_eq!(session.read_meta().expect("meta").state(), sdoc_core::Lifecycle::Finalized);
 
     let out = std::env::temp_dir().join(format!("sdoc-e2e-{id}"));
     let _ = std::fs::remove_dir_all(&out);
@@ -685,6 +693,7 @@ fn test_meta(id: &str, days_ago: u64) -> sdoc_core::Meta {
     let now = sdoc_core::session::now_unix_ms();
     sdoc_core::Meta {
         id: id.to_string(),
+        lifecycle: None,
         started_unix_ms: now.saturating_sub(days_ago * 86_400_000),
         shell: None,
         cwd: None,
@@ -694,6 +703,8 @@ fn test_meta(id: &str, days_ago: u64) -> sdoc_core::Meta {
         duration_ms: None,
         title: None,
         group: None,
+        event_schema: None,
+        git: None,
     }
 }
 
@@ -765,11 +776,14 @@ fn wrapper_failing_command_records_nonzero_exit() {
     let _g = lock();
     // Record a native command that exits non-zero: `bash` on Unix, `cmd` on
     // Windows (git-bash is not the recording shell there).
-    let session = if cfg!(windows) {
-        run_and_capture(&["screendoc", "record", "--size", "30x4", "cmd", "/c", "exit /b 3"])
+    // The CLI now propagates the recorded command's exit code, so this
+    // call is expected to fail.
+    let (code, session) = if cfg!(windows) {
+        run_and_capture_any(&["screendoc", "record", "--size", "30x4", "cmd", "/c", "exit /b 3"])
     } else {
-        run_and_capture(&["screendoc", "record", "--size", "30x4", "bash", "-c", "exit 3"])
+        run_and_capture_any(&["screendoc", "record", "--size", "30x4", "bash", "-c", "exit 3"])
     };
+    assert_ne!(code, 0, "a failing recorded command must fail the CLI call");
     let id = session.id().to_string();
     let events = session.read_events().expect("events");
     let end = events.iter().find(|e| matches!(e, Event::SessionEnd { .. })).expect("session end");
@@ -971,9 +985,9 @@ fn encrypted_record_roundtrips() {
 
     // Raw files carry the magic, not the plaintext.
     let raw = std::fs::read(s.cast_path()).expect("raw bytes");
-    assert!(raw.starts_with(b"SDOC1ENC"), "cast must be an encrypted record stream");
+    assert!(raw.starts_with(b"SDOC2ENC"), "cast must be an encrypted record stream");
     let ev = std::fs::read(s.events_path()).expect("events bytes");
-    assert!(ev.starts_with(b"SDOC1ENC"), "events must be encrypted");
+    assert!(ev.starts_with(b"SDOC2ENC"), "events must be encrypted");
     assert!(
         !raw.windows(marker.len()).any(|w| w == marker.as_bytes()),
         "plaintext must not appear in the encrypted cast"
@@ -1001,8 +1015,8 @@ fn encrypted_wrapper_meta_omits_command_title() {
     // A single compound argument so `command.first()` is the whole
     // command string — the shape that used to leak into meta.json.
     let compound = format!("sh -c \"echo {marker}\"");
-    let session =
-        run_and_capture(&["screendoc", "record", "--size", "40x6", "--encrypt", &compound]);
+    let (_code, session) =
+        run_and_capture_any(&["screendoc", "record", "--size", "40x6", "--encrypt", &compound]);
     let id = session.id().to_string();
     let meta = session.read_meta().expect("meta");
     assert!(
@@ -1034,6 +1048,384 @@ fn unencrypted_wrapper_meta_keeps_title() {
     cleanup(&[id]);
 }
 
+/// The CI recording example works: per-step sessions, a report, a summary,
+/// and a non-zero exit when a step fails. Runs against an isolated HOME.
+#[test]
+fn ci_record_example_produces_a_report() {
+    let _g = lock();
+    if find_in_path("bash").is_none() {
+        eprintln!("SKIP: bash not installed");
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("sdoc-ci-home-{}", std::process::id()));
+    let out = std::env::temp_dir().join(format!("sdoc-ci-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&home).unwrap();
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_screendoc")).parent().unwrap().to_path_buf();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/ci/ci-record.sh");
+    let status = std::process::Command::new("bash")
+        .arg(script)
+        .args(["--out", out.to_str().unwrap(), "ok=echo one", "fails=false", "after=echo two"])
+        .env("HOME", &home)
+        .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()))
+        .status()
+        .expect("run ci-record.sh");
+    assert!(!status.success(), "a failing step must fail the script");
+    let summary: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("summary.json")).unwrap())
+            .expect("summary json");
+    assert!(summary.get("exported").is_some());
+    // Three sessions were recorded and all are in the report.
+    let report = std::fs::read_dir(out.join("report")).unwrap().count();
+    assert_eq!(report, 3, "one session per step");
+    // Each session has a Markdown guide.
+    for entry in std::fs::read_dir(out.join("report")).unwrap().flatten() {
+        let md = std::fs::read_dir(entry.path())
+            .unwrap()
+            .flatten()
+            .filter(|f| f.path().extension().is_some_and(|e| e == "md"))
+            .count();
+        assert_eq!(md, 1, "a Markdown guide per session");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// `record` captures local Git context (branch, commit, dirty) when the
+/// recorded directory is a repository; `SCREENDOC_NO_GIT` opts out.
+#[test]
+fn record_captures_git_context() {
+    let _g = lock();
+    if find_in_path("git").is_none() {
+        eprintln!("SKIP: git not installed");
+        return;
+    }
+    let repo = std::env::temp_dir().join(format!("sdoc-git-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            // Never target the outer repository through inherited vars.
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .expect("run git");
+        assert!(st.success(), "git {args:?}");
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f.txt"), "x").unwrap();
+    run_git(&["add", "f.txt"]);
+    run_git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "one"]);
+
+    let session = run_and_capture(&[
+        "screendoc",
+        "record",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--size",
+        "40x6",
+        "echo",
+        "hi",
+    ]);
+    let git = session.read_meta().unwrap().git.expect("git context captured");
+    assert_eq!(git.branch, "main");
+    assert_eq!(git.repo, repo.file_name().unwrap().to_string_lossy());
+    assert_eq!(git.commit.len(), 40);
+    assert!(!git.dirty);
+    cleanup(&[session.id().to_string()]);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// `diff`: identical sessions exit 0, different ones exit 1, and the JSON
+/// form has the documented shape.
+#[test]
+fn diff_compares_two_sessions() {
+    let _g = lock();
+    let a = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "one"]);
+    let b = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "two"]);
+    // Two independent recordings carry shell noise that legitimately differs,
+    // so the identical case compares a session with itself.
+    let code = run_cli(&["screendoc", "diff", a.id(), a.id(), "--output"]);
+    assert_eq!(code, 0, "a session compares identical with itself");
+    // Deterministic: repeating the comparison gives the same verdict.
+    assert_eq!(run_cli(&["screendoc", "diff", a.id(), b.id(), "--output"]), 1);
+    assert_eq!(run_cli(&["screendoc", "diff", a.id(), b.id(), "--output"]), 1);
+    // The command metadata can coincide (the prompt hook records the same
+    // command), so the difference is in the output.
+    let code = run_cli(&["screendoc", "diff", a.id(), b.id(), "--output", "--json"]);
+    assert_eq!(code, 1, "different sessions report a difference");
+    // A missing session is an error code (2), not a difference.
+    assert_eq!(run_cli(&["screendoc", "diff", a.id(), "no-such-session"]), 2);
+    cleanup(&[a.id().to_string(), b.id().to_string()]);
+}
+
+/// `stats`: analytics derived locally, text and JSON.
+#[test]
+fn stats_reports_metrics() {
+    let _g = lock();
+    let session = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "hi"]);
+    let id = session.id().to_string();
+    // Capture the JSON through the library-level API (the CLI prints it).
+    let a = sdoc_core::analytics::analyze(
+        &sdoc_core::Session::open(&id).unwrap(),
+        &sdoc_core::analytics::AnalyticsOptions::default(),
+    )
+    .expect("analyze");
+    assert!(a.commands >= 1);
+    assert!(a.duration_ms.is_some());
+    let v = a.to_json();
+    for k in ["session", "commands", "failed_commands", "exit_codes", "idle_ms", "activity"] {
+        assert!(v.get(k).is_some(), "missing {k}");
+    }
+    // The CLI path works in both formats.
+    assert_eq!(run_cli(&["screendoc", "stats", &id, "--json"]), 0);
+    assert_eq!(run_cli(&["screendoc", "stats", &id]), 0);
+    assert_eq!(run_cli(&["screendoc", "stats", &id, "--interval", "1s"]), 0);
+    cleanup(&[id]);
+}
+
+/// `bookmark`: an annotation is appended (before and after finalization)
+/// and survives reopening; `--at` is validated.
+#[test]
+fn bookmark_is_persisted_and_survives_reopen() {
+    let _g = lock();
+    let session = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "hi"]);
+    let id = session.id().to_string();
+    // During/after recording: session resolved explicitly.
+    assert_eq!(
+        run_cli(&["screendoc", "bookmark", "check the build", "--session", &id, "--at", "0:00"]),
+        0
+    );
+    let reopened = sdoc_core::Session::open(&id).expect("open");
+    let events = reopened.read_events().expect("events");
+    assert!(
+        events.iter().any(
+            |e| matches!(e, Event::Bookmark { at_ms: 0, title } if title == "check the build")
+        )
+    );
+    // Past the end of the session is refused.
+    assert_eq!(
+        run_cli(&["screendoc", "bookmark", "too late", "--session", &id, "--at", "99:00"]),
+        1
+    );
+    cleanup(&[id]);
+}
+
+/// `export`: batch over several sessions with a naming template, a
+/// per-session JSON summary, partial failure reporting and template
+/// containment.
+#[test]
+fn export_batch_reports_per_session_and_contains_paths() {
+    let _g = lock();
+    let a = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "a"]);
+    let b = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "b"]);
+    let out = std::env::temp_dir().join(format!("sdoc-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    let code = run_cli(&[
+        "screendoc",
+        "export",
+        a.id(),
+        b.id(),
+        "no-such-session",
+        "--out",
+        out.to_string_lossy().as_ref(),
+        "--template",
+        "{date}-{id}",
+        "--md",
+        "--export-json",
+    ]);
+    assert_eq!(code, 1, "a missing id is a per-session failure, not a batch abort");
+    for id in [a.id(), b.id()] {
+        let dir = std::fs::read_dir(&out)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().ends_with(id))
+            .expect("per-session dir");
+        assert!(dir.join(format!("{id}.md")).exists());
+        assert!(dir.join(format!("{id}.json")).exists());
+    }
+    // A template that escapes the destination is refused.
+    assert_eq!(
+        run_cli(&[
+            "screendoc",
+            "export",
+            a.id(),
+            "--out",
+            out.to_string_lossy().as_ref(),
+            "--template",
+            "../escape",
+            "--md",
+        ]),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&out);
+    cleanup(&[a.id().to_string(), b.id().to_string()]);
+}
+
+/// `render --list-exporters` reports the capability table, and the new JSON
+/// exporter is reachable through the same dispatcher.
+#[test]
+fn render_lists_exporters_and_exports_json() {
+    let _g = lock();
+    assert_eq!(run_cli(&["screendoc", "render", "--list-exporters", "x"]), 0);
+    let session = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "json out"]);
+    let id = session.id().to_string();
+    let out = std::env::temp_dir().join(format!("sdoc-json-{id}"));
+    let _ = std::fs::remove_dir_all(&out);
+    assert_eq!(
+        run_cli(&[
+            "screendoc",
+            "render",
+            &id,
+            "--export-json",
+            "--out",
+            out.to_string_lossy().as_ref()
+        ]),
+        0
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join(format!("{id}.json"))).unwrap())
+            .unwrap();
+    assert_eq!(v["schema_version"], 1);
+    assert!(v["events"].as_array().unwrap().len() >= 2);
+    assert!(!v["cast"]["events"].as_array().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&out);
+    cleanup(&[id]);
+}
+
+/// `render --md`: a Markdown guide plus manifest, deterministic, with
+/// section selection and the secret policy wired through the CLI.
+#[test]
+fn render_markdown_export_via_cli() {
+    let _g = lock();
+    let session = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "hello md"]);
+    let id = session.id().to_string();
+    let out = std::env::temp_dir().join(format!("sdoc-md-{id}"));
+    let _ = std::fs::remove_dir_all(&out);
+    let code = run_cli(&[
+        "screendoc",
+        "render",
+        &id,
+        "--md",
+        "--md-sections",
+        "summary,commands,output",
+        "--out",
+        out.to_string_lossy().as_ref(),
+    ]);
+    assert_eq!(code, 0);
+    let md = std::fs::read_to_string(out.join(format!("{id}.md"))).expect("markdown");
+    assert!(md.contains("hello md"), "{md}");
+    assert!(md.contains("# "));
+    let first = md.clone();
+    // Deterministic: a second run produces identical bytes.
+    assert_eq!(
+        run_cli(&[
+            "screendoc",
+            "render",
+            &id,
+            "--md",
+            "--md-sections",
+            "summary,commands,output",
+            "--out",
+            out.to_string_lossy().as_ref()
+        ]),
+        0
+    );
+    assert_eq!(std::fs::read_to_string(out.join(format!("{id}.md"))).unwrap(), first);
+    // Manifest contract.
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out.join(format!("{id}.md.manifest.json"))).expect("manifest"),
+    )
+    .expect("manifest json");
+    assert_eq!(manifest["session"]["id"], id);
+    assert_eq!(manifest["redaction"]["policy"], "mask");
+    // An invalid section list is a usage error.
+    assert_eq!(
+        run_cli(&[
+            "screendoc",
+            "render",
+            &id,
+            "--md",
+            "--md-sections",
+            "bogus",
+            "--out",
+            out.to_string_lossy().as_ref()
+        ]),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&out);
+    cleanup(&[id]);
+}
+
+/// `inspect`: read-only secret preflight with stable exit codes (0 clean,
+/// 1 findings, 2 scan error); the JSON schema is covered by the sdoc-core
+/// unit tests.
+#[test]
+fn inspect_reports_findings_without_leaking_or_modifying() {
+    let _g = lock();
+    let token = format!("ghp_{}{}", "A".repeat(20), std::process::id());
+    let session = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", &token]);
+    let id = session.id().to_string();
+    let before = std::fs::read(session.cast_path()).expect("cast");
+
+    // Findings: exit 1, JSON contract, and the credential never appears.
+    let matches = Cli::command()
+        .try_get_matches_from(["screendoc", "inspect", &id, "--json"])
+        .expect("parse");
+    let cli = Cli::from_arg_matches(&matches).expect("cli");
+    let code = screendoc::run::execute(&cli).expect("inspect");
+    assert_eq!(code, 1, "findings must exit 1");
+
+    // Scan error: exit 2.
+    let matches = Cli::command()
+        .try_get_matches_from(["screendoc", "inspect", "no-such-session", "--json"])
+        .expect("parse");
+    let cli = Cli::from_arg_matches(&matches).expect("cli");
+    assert_eq!(screendoc::run::execute(&cli).expect("inspect"), 2);
+
+    // No findings: exit 0 on a session recorded without secrets.
+    let clean = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "hello"]);
+    assert_eq!(run_cli(&["screendoc", "inspect", clean.id()]), 0);
+
+    // Read-only: the source is byte-identical.
+    assert_eq!(std::fs::read(session.cast_path()).expect("cast"), before);
+    cleanup(&[id, clean.id().to_string()]);
+}
+
+/// `recover` lists sessions needing recovery, dry-runs without changes, and
+/// repairs an interrupted session through the CLI.
+#[test]
+fn recover_command_repairs_interrupted_session() {
+    let _g = lock();
+    let session = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "hi"]);
+    let id = session.id().to_string();
+    // Simulate a crash: leave the session in a non-final state and corrupt
+    // the tail of the event log.
+    session.mark(sdoc_core::Lifecycle::Finalizing).expect("mark");
+    let mut text = std::fs::read_to_string(session.events_path()).expect("events");
+    text.push_str("{\"e\":\"chapter\",\"at_m");
+    std::fs::write(session.events_path(), text).expect("corrupt");
+
+    // Listed as needing recovery.
+    assert_eq!(run_cli(&["screendoc", "recover"]), 0);
+    // Dry run changes nothing.
+    assert_eq!(run_cli(&["screendoc", "recover", &id, "--dry-run"]), 0);
+    assert!(std::fs::read_to_string(session.events_path()).unwrap().contains("at_m"));
+    // A possibly live session needs --force for the real repair.
+    assert_eq!(run_cli(&["screendoc", "recover", &id]), 0);
+    assert_eq!(run_cli(&["screendoc", "recover", &id, "--force"]), 0);
+    let reopened = sdoc_core::Session::open(&id).expect("open");
+    assert!(reopened.read_events().is_ok(), "event log must be readable again");
+    assert_eq!(reopened.read_meta().unwrap().state(), sdoc_core::Lifecycle::Interrupted);
+    cleanup(&[id]);
+}
+
 /// `redact` on an encrypted session stays encrypted and masks.
 #[test]
 fn redact_works_on_encrypted_sessions() {
@@ -1058,8 +1450,41 @@ fn redact_works_on_encrypted_sessions() {
     assert!(cast.contains("MASKED"), "redaction must apply through decryption");
     assert!(!cast.contains(&marker), "original secret must be gone");
     let raw = std::fs::read(s.cast_path()).expect("raw");
-    assert!(raw.starts_with(b"SDOC1ENC"), "redacted files stay encrypted");
+    assert!(raw.starts_with(b"SDOC2ENC"), "redacted files stay encrypted");
 
+    cleanup(&[id]);
+}
+
+/// `redact` covers every persisted text field, not just the cast: marker
+/// titles and metadata are masked too, and the summary reports it.
+#[test]
+fn redact_covers_markers_and_metadata() {
+    let _g = lock();
+    let token = format!("mktok-{}", std::process::id());
+    // A finished recording (duration set) makes `chapter` append to the
+    // marker log, which is what this test checks.
+    let session = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "hi"]);
+    let id = session.id().to_string();
+    assert_eq!(
+        run_cli(&["screendoc", "chapter", &format!("chapter {token}"), "--session", &id]),
+        0
+    );
+    let mut meta = session.read_meta().expect("meta");
+    meta.title = Some(format!("title {token}"));
+    session.save_meta(&meta).expect("save meta");
+
+    assert_eq!(
+        run_cli(&["screendoc", "redact", &id, &token, "--replace", "MASKED", "--yes", "--json"]),
+        0
+    );
+
+    let s = sdoc_core::Session::open(&id).expect("open");
+    let events = s.read_events_text().expect("events");
+    assert!(!events.contains(&token), "chapter titles in events must be masked");
+    assert!(events.contains("MASKED"));
+    let meta_text = std::fs::read_to_string(s.meta_path()).expect("meta");
+    assert!(!meta_text.contains(&token), "metadata title must be masked");
+    assert!(meta_text.contains("MASKED"));
     cleanup(&[id]);
 }
 
@@ -1087,7 +1512,10 @@ fn encrypted_session_exports_plaintext_cast() {
     let exported = std::fs::read(out.join(format!("{id}.cast"))).expect("exported");
     let text = String::from_utf8_lossy(&exported);
     assert!(text.contains(&marker), "export decrypts");
-    assert!(!exported.starts_with(b"SDOC1ENC"), "export must not be encrypted");
+    assert!(
+        !exported.starts_with(b"SDOC1ENC") && !exported.starts_with(b"SDOC2ENC"),
+        "export must not be encrypted"
+    );
     let _ = std::fs::remove_dir_all(&out);
     cleanup(&[id]);
 }

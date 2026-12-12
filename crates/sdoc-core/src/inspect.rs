@@ -1,0 +1,360 @@
+//! Read-only secret preflight ("safe share") for sessions.
+//!
+//! [`inspect_session`] scans every persisted text field with the built-in
+//! secret detectors and any user rules, and reports *where* something
+//! matched (file, field, line) with a masked preview. It never modifies the
+//! session and never prints a matched credential: the preview masks the
+//! match and its surroundings with the same rules that a redaction would
+//! apply.
+//!
+//! The report is best-effort by nature: regular expressions cannot
+//! guarantee that every secret is found (see [`InspectReport::limitations`]).
+
+use crate::err::Result;
+use crate::redact::{CompiledRule, mask_rules};
+use crate::session::Session;
+
+/// One potential secret found by the preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretFinding {
+    /// Detector (rule) name.
+    pub rule: String,
+    /// Stored file the match was found in (`raw.cast`, `events.jsonl`, …).
+    pub file: String,
+    /// Field within that file (`output`, `command`, `title`, …).
+    pub field: String,
+    /// 1-based line number in the stored file.
+    pub line: usize,
+    /// Masked context: the match is replaced by the rule name, and the
+    /// surrounding text is itself masked with every rule.
+    pub preview: String,
+}
+
+/// Result of a preflight scan.
+#[derive(Debug, Clone)]
+pub struct InspectReport {
+    /// Session id scanned.
+    pub session: String,
+    /// Whether the session is encrypted at rest.
+    pub encrypted: bool,
+    /// Rule names that were applied, in order.
+    pub rules: Vec<String>,
+    /// Findings, in file/line order.
+    pub findings: Vec<SecretFinding>,
+    /// What the scan could not do; always non-empty.
+    pub limitations: Vec<String>,
+}
+
+impl InspectReport {
+    /// The documented JSON form (`--json`).
+    pub fn to_json(&self, applied: bool) -> serde_json::Value {
+        let mut by_rule = std::collections::BTreeMap::<&str, usize>::new();
+        let mut by_file = std::collections::BTreeMap::<&str, usize>::new();
+        for f in &self.findings {
+            *by_rule.entry(&f.rule).or_default() += 1;
+            *by_file.entry(&f.file).or_default() += 1;
+        }
+        serde_json::json!({
+            "session": self.session,
+            "encrypted": self.encrypted,
+            "rules": self.rules,
+            "findings": self.findings.iter().map(|f| serde_json::json!({
+                "rule": f.rule,
+                "file": f.file,
+                "field": f.field,
+                "line": f.line,
+                "preview": f.preview,
+            })).collect::<Vec<_>>(),
+            "counts": {
+                "total": self.findings.len(),
+                "by_rule": by_rule,
+                "by_file": by_file,
+            },
+            "limitations": self.limitations,
+            "applied": applied,
+        })
+    }
+}
+
+/// The scan limitations, always reported so a clean result is not read as
+/// a guarantee.
+pub fn default_limitations() -> Vec<String> {
+    [
+        "regex detectors are best-effort: no rule set can guarantee that every secret is found",
+        "a secret split across output chunks, ANSI escapes or event boundaries may be missed",
+        "only stored text is scanned; rendered artifacts (GIF/MP4/HTML) and frame images are not",
+        "encoded or transformed payloads (base64, compressed) are not decoded before matching",
+        "matching is line-oriented: a multiline secret (e.g. a PEM block spanning lines) may be missed",
+        "coverage is exactly the applied rule set: review it before trusting a clean result",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Scan a session for likely secrets without modifying it.
+pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<InspectReport> {
+    let mut findings = Vec::new();
+
+    // raw.cast: the payload of o/i events (as written by redaction).
+    let cast_text = session.read_cast_text()?;
+    for (n, line) in cast_text.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && let Some(arr) = v.as_array()
+            && arr.len() >= 3
+            && matches!(arr[1].as_str(), Some("o") | Some("i"))
+            && let Some(text) = arr[2].as_str()
+        {
+            scan_text(&mut findings, rules, "raw.cast", "output", n + 1, text);
+        } else if !trimmed.is_empty() && !trimmed.starts_with('{') {
+            // A malformed line is still text that could hold a secret.
+            scan_text(&mut findings, rules, "raw.cast", "unparsed", n + 1, trimmed);
+        }
+    }
+
+    // events.jsonl
+    let ev_text = session.read_events_text()?;
+    for (n, line) in ev_text.lines().enumerate() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
+            && let Some(obj) = v.as_object()
+        {
+            for field in ["command", "title", "reason"] {
+                if let Some(text) = obj.get(field).and_then(|v| v.as_str()) {
+                    scan_text(&mut findings, rules, "events.jsonl", field, n + 1, text);
+                }
+            }
+        } else if !line.trim().is_empty() {
+            scan_text(&mut findings, rules, "events.jsonl", "unparsed", n + 1, line.trim());
+        }
+    }
+
+    // markers.jsonl
+    let mk_text = session.read_markers_text()?;
+    for (n, line) in mk_text.lines().enumerate() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
+            && let Some(marker) = v.get("marker").and_then(|m| m.as_object())
+        {
+            for field in ["command", "title"] {
+                if let Some(text) = marker.get(field).and_then(|v| v.as_str()) {
+                    scan_text(&mut findings, rules, "markers.jsonl", field, n + 1, text);
+                }
+            }
+        } else if !line.trim().is_empty() {
+            scan_text(&mut findings, rules, "markers.jsonl", "unparsed", n + 1, line.trim());
+        }
+    }
+
+    // meta.json: user-provided free text.
+    let meta = session.read_meta()?;
+    for (field, value) in [("title", &meta.title), ("group", &meta.group), ("cwd", &meta.cwd)] {
+        if let Some(text) = value {
+            scan_text(&mut findings, rules, "meta.json", field, 1, text);
+        }
+    }
+    if let Some(g) = &meta.git {
+        scan_text(&mut findings, rules, "meta.json", "git.repo", 1, &g.repo);
+        scan_text(&mut findings, rules, "meta.json", "git.branch", 1, &g.branch);
+    }
+
+    Ok(InspectReport {
+        session: session.id().to_string(),
+        encrypted: session.is_encrypted(),
+        rules: rules.iter().map(|r| r.name.clone()).collect(),
+        findings,
+        limitations: default_limitations(),
+    })
+}
+
+/// Apply every rule to one text field and record each match.
+fn scan_text(
+    findings: &mut Vec<SecretFinding>,
+    rules: &[CompiledRule],
+    file: &str,
+    field: &str,
+    line: usize,
+    text: &str,
+) {
+    for rule in rules {
+        for m in rule.re.find_iter(text) {
+            findings.push(SecretFinding {
+                rule: rule.name.clone(),
+                file: file.to_string(),
+                field: field.to_string(),
+                line,
+                preview: masked_preview(text, m.start(), m.end(), &rule.name, rules),
+            });
+        }
+    }
+}
+
+/// A short context window around a match with the match replaced by the
+/// rule name and the context masked by every rule, so no credential is
+/// ever printed.
+fn masked_preview(
+    text: &str,
+    start: usize,
+    end: usize,
+    rule: &str,
+    rules: &[CompiledRule],
+) -> String {
+    const CTX: usize = 30;
+    // Mask the whole token around the match: a rule that matched only part
+    // of a credential must not leave the rest visible in the context.
+    let (start, end) = expand_token(text, start, end);
+    let before_start = text[..start].char_indices().rev().nth(CTX - 1).map(|(i, _)| i).unwrap_or(0);
+    let after_end = text[end..].char_indices().nth(CTX).map(|(i, _)| end + i).unwrap_or(text.len());
+    let (before, _) = mask_rules(&text[before_start..start], rules);
+    let (after, _) = mask_rules(&text[end..after_end], rules);
+    let lead = if before_start > 0 { "…" } else { "" };
+    let trail = if after_end < text.len() { "…" } else { "" };
+    format!("{lead}{before}[{rule}]{after}{trail}")
+}
+
+/// Widen `[start, end)` to the surrounding non-whitespace token.
+fn expand_token(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let mut s = start;
+    while s > 0 {
+        let prev = text[..s].chars().next_back().expect("s > 0 is a char boundary");
+        if prev.is_whitespace() {
+            break;
+        }
+        s -= prev.len_utf8();
+    }
+    let mut e = end;
+    for c in text[e..].chars() {
+        if c.is_whitespace() {
+            break;
+        }
+        e += c.len_utf8();
+    }
+    (s, e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Event, Meta, Mode};
+    use crate::redact::secret_rules;
+
+    fn meta() -> Meta {
+        Meta {
+            id: crate::session::new_session_id(),
+            lifecycle: None,
+            started_unix_ms: crate::session::now_unix_ms(),
+            shell: Some("bash".into()),
+            cwd: Some("/home/user/project".into()),
+            mode: Mode::Wrapper,
+            video: true,
+            pane_target: None,
+            duration_ms: None,
+            title: Some("deploy".into()),
+            group: None,
+            event_schema: None,
+            git: None,
+        }
+    }
+
+    #[test]
+    fn finds_credentials_in_every_field_and_never_shows_them() -> Result<()> {
+        let mut m = meta();
+        m.cwd = Some("dir AKIAIOSFODNN7EXAMPLE".into());
+        m.title = Some("deploy ghp_ABCDEFghijklmnopQKLMNOpqrs".into());
+        let s = Session::create(&m)?;
+        s.append_event(&Event::Command {
+            at_ms: 1,
+            seq: 1,
+            exit_code: 0,
+            command: "export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE".into(),
+        })?;
+        s.write_cast_text("[0.0, \"o\", \"token sk-abcdefghijklmnopqrstuvwxyz\"]\n")?;
+
+        let report = inspect_session(&s, &secret_rules())?;
+        assert!(!report.findings.is_empty());
+        let files: std::collections::HashSet<_> =
+            report.findings.iter().map(|f| f.file.as_str()).collect();
+        assert!(files.contains("meta.json"));
+        assert!(files.contains("events.jsonl"));
+        assert!(files.contains("raw.cast"));
+        for f in &report.findings {
+            assert!(!f.preview.contains("AKIAIOSFODNN7EXAMPLE"), "leak: {}", f.preview);
+            assert!(!f.preview.contains("ghp_ABCDEF"), "leak: {}", f.preview);
+            assert!(!f.preview.contains("sk-abcdefghijklmnop"), "leak: {}", f.preview);
+            assert!(f.preview.contains(&format!("[{}]", f.rule)));
+        }
+        assert!(!report.limitations.is_empty());
+        // Read-only: the session is unchanged.
+        assert!(s.read_events_text()?.contains("AKIAIOSFODNN7EXAMPLE"));
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn clean_and_false_positive_texts_produce_no_findings() -> Result<()> {
+        let m = meta();
+        let s = Session::create(&m)?;
+        s.append_event(&Event::Chapter {
+            at_ms: 1,
+            title: "build and test".into(),
+            source: crate::event::ChapterSource::Manual,
+        })?;
+        // Too short to be an AWS key: a false-positive shape, not a secret.
+        s.write_cast_text("[0.0, \"o\", \"AKIA123 is not a key\"]\n")?;
+        let report = inspect_session(&s, &secret_rules())?;
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn custom_rules_are_applied() -> Result<()> {
+        let m = meta();
+        let s = Session::create(&m)?;
+        s.write_cast_text("[0.0, \"o\", \"internal-token 42abc\"]\n")?;
+        let rules = vec![CompiledRule {
+            name: "internal".into(),
+            re: regex::Regex::new("42abc").unwrap(),
+            replacement: "***".into(),
+        }];
+        let report = inspect_session(&s, &rules)?;
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].rule, "internal");
+        assert!(!report.findings[0].preview.contains("42abc"));
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_sessions_are_scanned_through_decryption() -> Result<()> {
+        let m = meta();
+        let s = Session::create_encrypted(&m)?;
+        s.append_event(&Event::Command {
+            at_ms: 1,
+            seq: 1,
+            exit_code: 0,
+            // Clearly a placeholder; still matches the bearer-token shape
+            // the detector targets.
+            command: "the server said: Bearer placeholder-placeholder=".into(),
+        })?;
+        let report = inspect_session(&s, &secret_rules())?;
+        assert!(report.encrypted);
+        assert!(report.findings.iter().any(|f| f.rule == "bearer-token"));
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn json_contract_has_the_documented_fields() -> Result<()> {
+        let m = meta();
+        let s = Session::create(&m)?;
+        let report = inspect_session(&s, &secret_rules())?;
+        let v = report.to_json(false);
+        for k in ["session", "encrypted", "rules", "findings", "counts", "limitations", "applied"] {
+            assert!(v.get(k).is_some(), "missing {k}");
+        }
+        assert_eq!(v["applied"], false);
+        assert_eq!(v["counts"]["total"], 0);
+        s.remove()?;
+        Ok(())
+    }
+}

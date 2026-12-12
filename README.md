@@ -154,6 +154,15 @@ screendoc search "make"                  # find that build across sessions
 | `config` | `show` / `get` / `set` the user config file |
 | `stop` | Finalize a background tmux recording |
 | `doctor` / `completions` | Environment check / shell completions |
+| `recover` | Inspect/repair sessions left unfinished by a crash (`--dry-run`, `--json`) |
+| `inspect` | Read-only secret preflight before sharing (`--rules`, `--pattern`, `--apply`, `--json`) |
+| `stats` | Session analytics: commands, failures, exit codes, idle estimate, activity (`--json`) |
+| `export` | Batch-export sessions with naming templates and optional `--watch` |
+| `diff` | Compare two sessions (commands, normalized output, JSON) |
+
+CI recording: [`examples/ci/`](examples/ci/) records build/test steps and
+uploads a sanitized report (docs: [docs/ci.md](docs/ci.md)).
+| `validate` | Check a session against the documented [event schema](docs/event-schema.md) |
 
 ## Configuration
 
@@ -169,12 +178,14 @@ Keys: `fps`, `gif_fps`, `speed`, `cols`, `rows`, `port`, `cell_width`,
 
 - **Encryption at rest (opt-in):** `record --encrypt` / `on --encrypt`
   (or the `encrypt` config key) stores the session's content files
-  (`events.jsonl`, `markers.jsonl`, `raw.cast`) as per-line AES-256-GCM
-  records under a 32-byte key at `~/.screendoc/key` (mode 0600). Every
-  read path (play, render, redact, search, the web players) decrypts
-  transparently; `render --cast` is the explicit decryption point. A
-  wrong key or tampered bytes fail with a clean error, never a panic
-  (fuzzed: `fuzz/fuzz_targets/enc.rs`, 630k+ runs clean).
+  (`events.jsonl`, `markers.jsonl`, `raw.cast`) as AES-256-GCM record logs
+  under a 32-byte key at `~/.screendoc/key` (mode 0600). Records are
+  sequence-numbered and bound to their file, and finalized files carry a
+  completion manifest, so removed, reordered or duplicated records are
+  detected on read. Every read path (play, render, redact, search, the web
+  players) decrypts transparently; `render --cast` is the explicit
+  decryption point. A wrong key or tampered bytes fail with a clean error,
+  never a panic (fuzzed: `fuzz/fuzz_targets/enc.rs`).
 - Session files are created **owner-only** (`0700` directory, `0600` logs)
   on Unix even when encryption is off.
 - `redact --secret` runs built-in high-precision detectors (AWS/GitHub/
@@ -182,8 +193,12 @@ Keys: `fps`, `gif_fps`, `speed`, `cols`, `rows`, `port`, `cell_width`,
   bearer tokens, credential assignments like `DB_PASSWORD=…`);
   `redact --rules file` adds your own regexes (`regex` or
   `regex<TAB>replacement` per line, `#` comments).
-- `render --web` and the exported `.cast` are shareable only after
-  redaction or export — there is no secret-stripping on render.
+- `inspect <id>` is a read-only preflight (masked previews, JSON, exit
+  0/1/2); the Markdown and JSON exporters apply the secret policy (`mask`
+  by default). The HTML player and exported `.cast` contain the text as
+  recorded, so redact before sharing them.
+- Full details: [docs/security-and-privacy.md](docs/security-and-privacy.md)
+  and [docs/threat-model.md](docs/threat-model.md).
 - **Dependency license audit:** `scripts/license-audit.sh` regenerates
   `docs/LICENSES.md` from the pinned lockfile and fails on any license
   outside the allowlist (permissive + font-data + one audited
@@ -196,7 +211,7 @@ Keys: `fps`, `gif_fps`, `speed`, `cols`, `rows`, `port`, `cell_width`,
 - **Retention:** `prune --older-than/--keep/--all` for manual cleanup;
   set `retention_days` (0 = off) in the config for automatic cleanup
   after each recording finalizes.
-- **Machine output:** `--json` on `import`, `prune`, `redact`, `list`,
+- **Machine output:** `--json` on `import`, `prune`, `redact`, `recover`, `list`,
   `search`, `status`, `doctor`; `list --csv` for spreadsheets.
 - **Performance evidence:** `scripts/perf-check.sh` synthesizes a
   30-minute session (9k events) and asserts wall time + peak RSS budgets

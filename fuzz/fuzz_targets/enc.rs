@@ -17,10 +17,17 @@ fuzz_target!(|data: &[u8]| {
     let path = dir.join("fuzz.enc");
     let _ = std::fs::write(&path, data);
 
-    // A key is required; use a fixed one so the fuzzer explores record
-    // structure, not key derivation.
-    let key = sdoc_core::encryption::SessionKey::from_bytes([0u8; 32]);
+    // A key is required; derive it from the input so the fuzzer explores
+    // record structure without a hard-coded key.
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    let seed = hasher.finish();
+    let key_bytes: [u8; 32] = std::array::from_fn(|i| (seed.rotate_left(i as u32 * 8) >> 8) as u8);
+    let key = sdoc_core::encryption::SessionKey::from_bytes(key_bytes);
     let _ = key.decrypt_stream(&path);
+    // The v2 parser (header, record kinds, sequence numbers, manifest).
+    let _ = key.read_log(&path);
     // Plain-text files (no magic) must be a clean error too.
     let plain = dir.join("plain.enc");
     let _ = std::fs::write(&plain, data);

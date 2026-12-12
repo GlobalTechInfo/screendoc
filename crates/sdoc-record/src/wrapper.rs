@@ -33,6 +33,11 @@ pub struct WrapperSummary {
     pub session: Session,
     /// Number of command markers captured.
     pub commands: usize,
+    /// Whether the recording was interrupted by a signal (Ctrl-C, SIGTERM,
+    /// hangup) rather than the command finishing.
+    pub interrupted: bool,
+    /// The recorded command's exit code (so scripts and CI see real failures).
+    pub exit_code: i32,
 }
 
 /// Run a command and capture a full cast.
@@ -63,6 +68,7 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
 
     let meta = Meta {
         id: new_session_id(),
+        lifecycle: None,
         started_unix_ms: now_unix_ms(),
         shell: Some(shell.into()),
         cwd: opts.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -72,6 +78,8 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
         duration_ms: None,
         title: if opts.encrypt { None } else { opts.command.first().cloned() },
         group: None,
+        event_schema: None,
+        git: sdoc_core::git::capture(opts.cwd.as_deref()),
     };
     let session =
         if opts.encrypt { Session::create_encrypted(&meta)? } else { Session::create(&meta)? };
@@ -127,36 +135,71 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
     let mut demuxer = MarkerReader::new();
     let mut commands = 0usize;
     let mut interrupted = false;
+    // Set when the disk cannot accept more data: the recording stops but the
+    // partial session is kept and marked interrupted.
+    let mut storage_error: Option<anyhow::Error> = None;
 
     let mut reader = master.try_clone_reader().context("failed to clone pty reader")?;
-    let mut buf = [0u8; 8192];
+    // A blocking read would keep a silent command (`sleep 600`) running
+    // after SIGTERM; read in a helper thread and poll with a timeout so
+    // the stop flag is always honored promptly.
+    // Bounded: the reader blocks when persistence falls behind, so memory
+    // cannot grow with the backlog.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            // A read error means the pty was torn down (EIO on Linux once
+            // every slave is closed), which ends the stream.
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
     loop {
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
             interrupted = true;
             let _ = child.kill();
             break;
         }
-        // A read error here means the pty was torn down (EIO on Linux once
-        // every slave is closed), which we treat as end-of-stream.
-        match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let now_ms = t0.elapsed().as_millis() as u64;
-                let (clean, markers) = demuxer.feed(&buf[..n]);
-                let clean_str = String::from_utf8_lossy(&clean);
-                cast.output(now_ms, &clean_str)?;
-                for m in markers {
-                    for ev in m.to_events(now_ms) {
-                        if matches!(ev, Event::Command { .. }) {
-                            commands += 1;
+        let chunk = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(c) => c,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        {
+            let now_ms = t0.elapsed().as_millis() as u64;
+            let (clean, markers) = demuxer.feed(&chunk);
+            let clean_str = String::from_utf8_lossy(&clean);
+            if let Err(e) = cast.output(now_ms, &clean_str).map_err(anyhow::Error::from).and_then(
+                |()| -> anyhow::Result<()> {
+                    for m in markers {
+                        for ev in m.to_events(now_ms) {
+                            if matches!(ev, Event::Command { .. }) {
+                                commands += 1;
+                            }
+                            session.append_event(&ev)?;
                         }
-                        session.append_event(&ev)?;
                     }
+                    Ok(())
+                },
+            ) {
+                if sdoc_core::is_storage_full(e.as_ref()) {
+                    storage_error = Some(e);
+                    let _ = child.kill();
+                    break;
                 }
+                return Err(e);
             }
         }
     }
 
+    drop(rx);
     let exit_status = if interrupted {
         let _ = child.kill();
         child.wait().unwrap_or_else(|_| portable_pty::ExitStatus::with_signal("SIGTERM"))
@@ -165,22 +208,44 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
     };
     let end_ms = t0.elapsed().as_millis() as u64;
     let code = exit_status.exit_code() as i32;
-    let reason = if interrupted {
-        "interrupted (Ctrl-C)".to_string()
+    let reason = if storage_error.is_some() {
+        "interrupted (storage full)".to_string()
+    } else if interrupted {
+        "interrupted (signal)".to_string()
     } else {
         match exit_status.signal() {
             Some(sig) => format!("killed by {sig}"),
             None => format!("exit {code}"),
         }
     };
-    session.append_event(&Event::SessionEnd { at_ms: end_ms, reason })?;
-
     let mut finalized = meta;
     finalized.duration_ms = Some(end_ms);
-    session.save_meta(&finalized)?;
-    cast.finish()?;
 
-    Ok(WrapperSummary { session, commands })
+    if let Some(e) = storage_error {
+        // Best effort: the disk is full, so even metadata writes may fail.
+        // Keep whatever is on disk and never claim a clean finish.
+        let _ = session.append_event(&Event::SessionEnd { at_ms: end_ms, reason });
+        finalized.lifecycle = Some(sdoc_core::Lifecycle::Interrupted);
+        let _ = session.save_meta(&finalized);
+        let _ = cast.finish();
+        // Release the active pointer so the suggested recovery is not
+        // refused as "possibly live" (it only clears our own id).
+        let _ = Session::clear_active(session.id());
+        let id = session.id().to_string();
+        return Err(e.context(format!(
+            "storage full while recording; the partial session {id} is kept. \
+             Free disk space, then run `screendoc recover {id}`"
+        )));
+    }
+
+    session.append_event(&Event::SessionEnd { at_ms: end_ms, reason })?;
+    let guard = session.begin_finalize()?;
+    session.save_finalizing_meta(&finalized)?;
+    session.seal()?;
+    cast.finish()?;
+    guard.commit()?;
+
+    Ok(WrapperSummary { session, commands, interrupted, exit_code: code })
 }
 
 /// Windows: record a command through the native shell's stdout/stderr
@@ -199,6 +264,7 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
 
     let meta = Meta {
         id: new_session_id(),
+        lifecycle: None,
         started_unix_ms: now_unix_ms(),
         shell: Some(shell.into()),
         cwd: opts.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -208,6 +274,8 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
         duration_ms: None,
         title: if opts.encrypt { None } else { opts.command.first().cloned() },
         group: None,
+        event_schema: None,
+        git: sdoc_core::git::capture(opts.cwd.as_deref()),
     };
     let session =
         if opts.encrypt { Session::create_encrypted(&meta)? } else { Session::create(&meta)? };
@@ -261,7 +329,9 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
     // drains finish (end-of-stream on both pipes).
     let stdout = child.stdout.take().expect("stdout was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    // Bounded: the reader blocks when persistence falls behind, so memory
+    // cannot grow with the backlog.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
     {
         let txo = tx.clone();
         std::thread::spawn(move || drain_pipe(stdout, txo));
@@ -271,26 +341,45 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
     drop(tx);
 
     let mut interrupted = false;
-    for chunk in rx {
+    let mut storage_error: Option<anyhow::Error> = None;
+    loop {
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
             interrupted = true;
             let _ = child.kill();
             break;
         }
+        let chunk = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(c) => c,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let now_ms = t0.elapsed().as_millis() as u64;
         let (clean, markers) = demuxer.feed(&chunk);
         let clean_str = String::from_utf8_lossy(&clean);
-        cast.output(now_ms, &clean_str)?;
-        for m in markers {
-            for ev in m.to_events(now_ms) {
-                if matches!(ev, Event::Command { .. }) {
-                    commands += 1;
+        let written = cast.output(now_ms, &clean_str).map_err(anyhow::Error::from).and_then(
+            |()| -> anyhow::Result<()> {
+                for m in markers {
+                    for ev in m.to_events(now_ms) {
+                        if matches!(ev, Event::Command { .. }) {
+                            commands += 1;
+                        }
+                        session.append_event(&ev)?;
+                    }
                 }
-                session.append_event(&ev)?;
+                Ok(())
+            },
+        );
+        if let Err(e) = written {
+            if sdoc_core::is_storage_full(e.as_ref()) {
+                storage_error = Some(e);
+                let _ = child.kill();
+                break;
             }
+            return Err(e);
         }
     }
 
+    drop(rx);
     let exit_status = if interrupted {
         let _ = child.kill();
         child.wait().unwrap_or_else(|_| std::process::ExitStatus::from_raw(1))
@@ -300,10 +389,11 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
     let end_ms = t0.elapsed().as_millis() as u64;
     let code = exit_status.code().unwrap_or(0) as i32;
 
-    if !interrupted && commands == 0 {
+    if !interrupted && storage_error.is_none() && commands == 0 {
         // The native Windows shells emit no OSC-90 markers, so synthesize the
         // single command event (and its auto-chapter) from the exit code
-        // once, mirroring what the bash demuxer path records on Unix.
+        // once, mirroring what the bash demuxer path records on Unix. On a
+        // full disk the storage handler below runs first (no extra write).
         let marker =
             sdoc_core::Marker::Cmd { seq: 1, exit_code: code, command: command_label.clone() };
         for ev in marker.to_events(end_ms) {
@@ -314,16 +404,39 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
         }
     }
 
-    let reason =
-        if interrupted { "interrupted (Ctrl-C)".to_string() } else { format!("exit {code}") };
-    session.append_event(&Event::SessionEnd { at_ms: end_ms, reason })?;
-
+    let reason = if storage_error.is_some() {
+        "interrupted (storage full)".to_string()
+    } else if interrupted {
+        "interrupted (signal)".to_string()
+    } else {
+        format!("exit {code}")
+    };
     let mut finalized = meta;
     finalized.duration_ms = Some(end_ms);
-    session.save_meta(&finalized)?;
-    cast.finish()?;
 
-    Ok(WrapperSummary { session, commands })
+    if let Some(e) = storage_error {
+        let _ = session.append_event(&Event::SessionEnd { at_ms: end_ms, reason });
+        finalized.lifecycle = Some(sdoc_core::Lifecycle::Interrupted);
+        let _ = session.save_meta(&finalized);
+        let _ = cast.finish();
+        // Release the active pointer so the suggested recovery is not
+        // refused as "possibly live" (it only clears our own id).
+        let _ = Session::clear_active(session.id());
+        let id = session.id().to_string();
+        return Err(e.context(format!(
+            "storage full while recording; the partial session {id} is kept. \
+             Free disk space, then run `screendoc recover {id}`"
+        )));
+    }
+
+    session.append_event(&Event::SessionEnd { at_ms: end_ms, reason })?;
+    let guard = session.begin_finalize()?;
+    session.save_finalizing_meta(&finalized)?;
+    session.seal()?;
+    cast.finish()?;
+    guard.commit()?;
+
+    Ok(WrapperSummary { session, commands, interrupted, exit_code: code })
 }
 
 /// Drain a pipe to end-of-stream, forwarding each chunk to the sender.
@@ -331,7 +444,7 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
 /// Runs on a dedicated thread so a blocked read cannot stall the main loop.
 /// The drain returns once the write side is closed.
 #[cfg(windows)]
-fn drain_pipe<R>(mut pipe: R, tx: std::sync::mpsc::Sender<Vec<u8>>)
+fn drain_pipe<R>(mut pipe: R, tx: std::sync::mpsc::SyncSender<Vec<u8>>)
 where
     R: Read + Send + 'static,
 {

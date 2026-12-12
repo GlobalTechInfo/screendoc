@@ -82,35 +82,33 @@ $url = "https://github.com/$Repo/releases/download/$apiVersion/$Artifact"
 $shaUrl = "$url.sha256"
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("screendoc-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmp | Out-Null
+Say "downloading $Artifact ($apiVersion, $Target)"
+$zip = Join-Path $tmp $Artifact
+Invoke-WebRequest -Uri $url -OutFile $zip -TimeoutSec 600
 try {
-    Say "downloading $Artifact ($apiVersion, $Target)"
-    $zip = Join-Path $tmp $Artifact
-    Invoke-WebRequest -Uri $url -OutFile $zip -TimeoutSec 600
-    try {
-        $sha = Invoke-WebRequest -Uri $shaUrl -OutFile (Join-Path $tmp "$Artifact.sha256") -TimeoutSec 30
-        $expected = (Get-Content (Join-Path $tmp "$Artifact.sha256") -Raw).Trim().Split('\s+')[0]
-        $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-        if ($expected -and $actual -ne $expected) {
-            throw "sha256 mismatch: expected $expected, got $actual"
-        }
-        Say "sha256 verified"
-    } catch [System.Net.WebException] {
-        Write-Verbose "no .sha256 published yet — skipping checksum verification"
+    $sha = Invoke-WebRequest -Uri $shaUrl -OutFile (Join-Path $tmp "$Artifact.sha256") -TimeoutSec 30
+    $expected = (Get-Content (Join-Path $tmp "$Artifact.sha256") -Raw).Trim().Split('\s+')[0]
+    $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+    if ($expected -and $actual -ne $expected) {
+        throw "sha256 mismatch: expected $expected, got $actual"
     }
-    Expand-Archive -Path $zip -DestinationPath $tmp -Force
+    Say "sha256 verified"
+} catch [System.Net.WebException] {
+    Write-Verbose "no .sha256 published yet — skipping checksum verification"
 }
-finally {
-    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
-}
+Expand-Archive -Path $zip -DestinationPath $tmp -Force
+# NOTE: $tmp is cleaned up only after the extracted binary has been used.
 
 # ---------------- install ----------------
 if (-not (Test-Path $InstallDir)) { New-Item -ItemType Directory -Path $InstallDir | Out-Null }
 $extracted = Get-ChildItem -Path $tmp -Filter "screendoc.exe" -Recurse | Select-Object -First 1
 if (-not $extracted) {
+    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
     Warn2 "download failed for $apiVersion (artifact not available yet) — use `cargo build --release` from a checkout."
     exit 1
 }
 Copy-Item $extracted.FullName $Bin -Force
+if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
 Say "installed $Bin ($apiVersion)"
 
 if (-not $NoPath) {

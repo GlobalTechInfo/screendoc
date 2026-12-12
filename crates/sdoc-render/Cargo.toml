@@ -17,9 +17,9 @@ anyhow = "=1.0.104"
 axum = "=0.8.9"
 image = "=0.25.10"
 # Active successor to rusttype (archived upstream): glyph rasterization, pinned.
-ab_glyph = "=0.2.32"
-sdoc-core = { version = "0.4.2", path = "../sdoc-core" }
-serde_json = "=1.0.154"
+ab_glyph = "=0.2.33"
+sdoc-core = { version = "0.5.0", path = "../sdoc-core" }
+serde_json = "=1.0.157"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros"] }
 vt100 = "=0.18.1"
 
@@ -28,6 +28,7 @@ vt100 = "=0.18.1"
 criterion = { version = "=0.8.2", default-features = false, features = [
     "html_reports",
 ] }
+tempfile = "=3.27.0"
 
 [[bench]]
 name = "render"

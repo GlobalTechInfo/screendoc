@@ -1,13 +1,15 @@
-//! Process-wide Ctrl-C flag.
+//! Process-wide stop flag (Ctrl-C and, on Unix, termination signals).
 //!
 //! A handler is registered exactly once, lazily, on first use: the CLI
 //! dispatches many subcommands in one process (and the test suite drives
 //! them in-process), and `ctrlc` allows a single handler per process.
 //!
 //! Backend per platform:
-//! - Unix: `signal_hook::flag` — a signal-safe handler that flips the
-//!   atomic directly in the signal context; no threads, no valgrind
-//!   findings.
+//! - Unix: `signal_hook::flag` for SIGINT (Ctrl-C), SIGTERM (`kill`, service
+//!   shutdown) and SIGHUP (terminal/hangup) — a signal-safe handler that
+//!   flips the atomic directly in the signal context; no threads, no
+//!   valgrind findings. The recorder loops check the flag and finalize
+//!   in order instead of dying mid-write.
 //! - Windows: `ctrlc` — the portable console-control equivalent.
 
 use std::sync::Once;
@@ -26,11 +28,13 @@ pub fn flag() -> &'static AtomicBool {
     REGISTERED.call_once(|| {
         #[cfg(unix)]
         {
-            use signal_hook::consts::SIGINT;
+            use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
             // Signal-safe: flips the atomic without allocation or locks.
-            // Best effort — if registration fails, Ctrl-C falls back to
+            // Best effort — if registration fails, the signal falls back to
             // the OS default (terminate) instead of our graceful finalize.
-            let _ = signal_hook::flag::register(SIGINT, &CTRL_C);
+            for sig in [SIGINT, SIGTERM, SIGHUP] {
+                let _ = signal_hook::flag::register(sig, &CTRL_C);
+            }
         }
         #[cfg(windows)]
         {

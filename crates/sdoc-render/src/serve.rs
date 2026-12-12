@@ -56,6 +56,7 @@ fn build_router(session: &Session) -> Result<Router> {
     let events = session.read_events().unwrap_or_default();
     let meta = session.read_meta().unwrap_or_else(|_| Meta {
         id: session.id().to_string(),
+        lifecycle: None,
         started_unix_ms: 0,
         shell: None,
         cwd: None,
@@ -65,6 +66,8 @@ fn build_router(session: &Session) -> Result<Router> {
         duration_ms: None,
         title: None,
         group: None,
+        event_schema: None,
+        git: None,
     });
 
     let events_json = serde_json::to_value(&events).unwrap_or_default();

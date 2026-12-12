@@ -9,7 +9,8 @@ use crate::ansi::{AnsiText as _, Bold as _};
 use anyhow::{Context, Result};
 use clap::CommandFactory;
 use sdoc_core::{
-    ChapterSource, Config, Event, Marker, MarkerRecord, Meta, Mode, Session, session::now_unix_ms,
+    ChapterSource, Config, Event, InspectReport, Marker, MarkerRecord, Meta, Mode, Session,
+    session::now_unix_ms,
 };
 use sdoc_record::ambient::{self, OnOptions};
 use sdoc_record::tmux as tmux_rec;
@@ -31,39 +32,35 @@ pub fn execute(cli: &Cli) -> Result<i32> {
             hook_append(kind, *seq, *rc, text, session)
         }
         Command::Chapter { title, session } => chapter(title, session),
-        Command::Render {
-            id,
-            gif,
-            mp4,
-            webm,
-            av1,
-            cast,
-            web,
-            chapters,
-            no_full,
-            frames,
-            fps,
-            gif_fps,
-            speed,
-            idle_limit,
+        Command::Bookmark { title, session, at } => bookmark(title, session, at),
+        Command::Stats { id, json, interval, idle_threshold } => {
+            stats(id, *json, interval.as_deref(), idle_threshold.as_deref())
+        }
+        Command::Render { id, export, list_exporters, out } => {
+            render(id.as_deref(), RenderFlags::from_export(export, *list_exporters), out)
+        }
+        Command::Diff { a, b, output, ignore_volatile, secrets, json } => {
+            diff(a, b, *output, *ignore_volatile, secrets.as_deref(), *json)
+        }
+        Command::Export {
+            ids,
+            export,
+            all,
+            include_unfinished,
+            template,
+            watch,
+            watch_interval,
+            json,
             out,
-        } => render(
-            id,
-            RenderFlags {
-                gif: *gif,
-                mp4: *mp4,
-                webm: *webm,
-                av1: *av1,
-                cast: *cast,
-                web: *web,
-                chapters: *chapters,
-                no_full: *no_full,
-                frames: *frames,
-                fps: *fps,
-                gif_fps: *gif_fps,
-                speed: *speed,
-                idle_limit: *idle_limit,
-            },
+        } => export_batch(
+            ids,
+            &RenderFlags::from_export(export, false),
+            *all,
+            *include_unfinished,
+            template,
+            *watch,
+            watch_interval,
+            *json,
             out,
         ),
         Command::Play { id, speed, fast, from, to } => play(id, *speed, *fast, *from, *to),
@@ -82,6 +79,13 @@ pub fn execute(cli: &Cli) -> Result<i32> {
             redact(id, pattern, replace, *secret, rules, *yes, *json)
         }
         Command::Doctor { json } => doctor(*json),
+        Command::Inspect { id, no_secret, rules, pattern, apply, yes, json } => {
+            inspect(id, !*no_secret, rules.as_deref(), pattern.as_deref(), *apply, *yes, *json)
+        }
+        Command::Validate { id, json } => validate(id, *json),
+        Command::Recover { id, dry_run, force, json } => {
+            recover(id.as_deref(), *dry_run, *force, *json)
+        }
         Command::Config { action } => match action {
             crate::cli::ConfigAction::Show => config_show(),
             crate::cli::ConfigAction::Get { key } => config_get(key),
@@ -118,14 +122,29 @@ fn record(
             println!("  session {}", id.dimmed());
         }
         let stop = sdoc_core::signal::flag();
+        let mut storage_error = None;
         loop {
-            grp.poll()?;
+            if let Err(e) = grp.poll() {
+                if sdoc_core::is_storage_full(e.as_ref()) {
+                    storage_error = Some(e);
+                    break;
+                }
+                return Err(e);
+            }
             if stop.load(Ordering::SeqCst) {
                 break;
             }
             thread::sleep(Duration::from_millis(150));
         }
-        let summaries = grp.stop()?;
+        // Best effort on a full disk: stop() finalizes what it can.
+        let summaries = match grp.stop() {
+            Ok(s) => s,
+            Err(e) if storage_error.is_some() || sdoc_core::is_storage_full(e.as_ref()) => {
+                storage_error.get_or_insert(e);
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
         for s in &summaries {
             println!(
                 "{} session {} finalized ({} commands).",
@@ -133,6 +152,11 @@ fn record(
                 s.session.id().bold(),
                 s.commands
             );
+        }
+        if let Some(e) = storage_error {
+            return Err(e.context(
+                "storage full while recording; partial sessions are kept. Free disk space, then run `screendoc recover`",
+            ));
         }
         return Ok(0);
     }
@@ -151,14 +175,30 @@ fn record(
                 format!("screendoc stop {}", rec.id()).yellow()
             );
             let stop = sdoc_core::signal::flag();
+            let mut storage_error = None;
             loop {
-                rec.poll()?;
+                if let Err(e) = rec.poll() {
+                    if sdoc_core::is_storage_full(e.as_ref()) {
+                        storage_error = Some(e);
+                        break;
+                    }
+                    return Err(e);
+                }
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(150));
             }
-            let summary = rec.stop()?;
+            let summary = match rec.stop() {
+                Ok(s) => s,
+                Err(e) if storage_error.is_some() || sdoc_core::is_storage_full(e.as_ref()) => {
+                    let e = storage_error.take().unwrap_or(e);
+                    return Err(e.context(
+                        "storage full while recording; the partial session is kept. Free disk space, then run `screendoc recover <id>`",
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
             println!(
                 "{} session {} finalized ({} commands, {} ms).",
                 "✓".green().bold(),
@@ -199,6 +239,17 @@ fn record(
             let summary = wrapper::run_wrapper(&opts)?;
             apply_retention(&cfg);
             let meta = summary.session.read_meta()?;
+            if summary.interrupted {
+                // Not a success: the command was cut short by a signal.
+                println!(
+                    "{} session {} interrupted after {} command(s), {}: the recording is kept.",
+                    "⚠".yellow().bold(),
+                    summary.session.id().bold(),
+                    summary.commands,
+                    fmt_duration(meta.duration_ms.unwrap_or(0))
+                );
+                return Ok(130);
+            }
             println!(
                 "{} session {} finalized: {} command(s), {}.",
                 "✓".green().bold(),
@@ -222,7 +273,9 @@ fn record(
                 "  render: {}",
                 format!("screendoc render {} --gif --mp4", summary.session.id()).yellow()
             );
-            Ok(0)
+            // Propagate the recorded command's exit code: a wrapper recording
+            // in CI must fail when the recorded step failed.
+            Ok(summary.exit_code)
         }
     }
 }
@@ -307,8 +360,126 @@ fn chapter(title: &str, session: &Option<String>) -> Result<i32> {
     Ok(0)
 }
 
+/// `screendoc stats <id> [--json] [--interval D] [--idle-threshold D]`.
+///
+/// All metrics are derived locally from the session's own files.
+fn stats(
+    id: &str,
+    json: bool,
+    interval: Option<&str>,
+    idle_threshold: Option<&str>,
+) -> Result<i32> {
+    use sdoc_core::analytics::{AnalyticsOptions, analyze};
+    let session = Session::open(id)?;
+    let mut opts = AnalyticsOptions::default();
+    if let Some(i) = interval {
+        opts.interval_ms = parse_duration(i)?;
+    }
+    if let Some(t) = idle_threshold {
+        opts.idle_threshold_ms = parse_duration(t)?;
+    }
+    let a = analyze(&session, &opts)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&a.to_json())?);
+        return Ok(0);
+    }
+    let dur = a.duration_ms.map(fmt_duration).unwrap_or_else(|| "unknown".into());
+    println!(
+        "{} {} ({} mode, {dur})",
+        "●".red(),
+        a.session.bold(),
+        mode_str(session.read_meta()?.mode)
+    );
+    println!("  commands:    {} ({} failed)", a.commands, a.failed_commands);
+    let codes: Vec<String> = a.exit_codes.iter().map(|(c, n)| format!("{c} ×{n}")).collect();
+    println!("  exit codes:  {}", if codes.is_empty() { "-".into() } else { codes.join(", ") });
+    match a.idle_ms {
+        Some(ms) => println!(
+            "  idle:        {} (gaps > {})",
+            fmt_duration(ms),
+            fmt_duration(a.idle_threshold_ms)
+        ),
+        None => println!("  idle:        unavailable"),
+    }
+    if !a.top_commands.is_empty() {
+        println!("  top commands:");
+        for (c, n) in &a.top_commands {
+            println!("    {:<16} {n}", c);
+        }
+    }
+    let max = a.activity.iter().map(|b| b.commands).max().unwrap_or(0);
+    if max > 0 {
+        println!("  activity ({} bins):", fmt_duration(a.activity_interval_ms));
+        for b in &a.activity {
+            if b.commands == 0 {
+                continue;
+            }
+            let bar = "█".repeat(b.commands.min(40));
+            println!("    {:>7} {bar} {}", fmt_duration(b.start_ms), b.commands);
+        }
+    }
+    for n in &a.notes {
+        println!("  {}", format!("note: {n}").dimmed());
+    }
+    Ok(0)
+}
+
+/// `screendoc bookmark <title> [--session <id>] [--at <time>]`.
+///
+/// Appends a bookmark event. Works after finalization too: the annotation
+/// is append-only, never edited in place.
+fn bookmark(title: &str, session: &Option<String>, at: &Option<String>) -> Result<i32> {
+    let id = ambient::resolve_session_id(session.as_deref()).map_err(anyhow::Error::msg)?;
+    let sess = Session::open(&id)?;
+    let meta = sess.read_meta()?;
+    let at_ms = match at {
+        Some(a) => parse_at(a)?,
+        None => {
+            // Implicit time: now, clamped to a finished session's end.
+            let elapsed = now_unix_ms().saturating_sub(meta.started_unix_ms);
+            match meta.duration_ms {
+                Some(dur) => elapsed.min(dur),
+                None => elapsed,
+            }
+        }
+    };
+    if let Some(dur) = meta.duration_ms
+        && at_ms > dur
+    {
+        anyhow::bail!(
+            "--at is past the end of the session ({}); see `screendoc list`",
+            fmt_duration(dur)
+        );
+    }
+    sess.append_event(&Event::Bookmark { at_ms, title: title.to_string() })?;
+    println!(
+        "{} bookmark “{}” at {} added to session {}.",
+        "✓".green().bold(),
+        title.cyan(),
+        fmt_duration(at_ms),
+        id.bold()
+    );
+    Ok(0)
+}
+
+/// Parse a bookmark time: `m:ss` or a duration (`90s`, `2m`).
+fn parse_at(s: &str) -> Result<u64> {
+    if let Some((m, sec)) = s.trim().split_once(':') {
+        let m: u64 = m.trim().parse().with_context(|| format!("bad minutes in `{s}`"))?;
+        let sec: u64 = sec.trim().parse().with_context(|| format!("bad seconds in `{s}`"))?;
+        if sec >= 60 {
+            anyhow::bail!("seconds must be < 60 in `{s}`");
+        }
+        return m
+            .checked_mul(60_000)
+            .and_then(|ms| ms.checked_add(sec * 1000))
+            .with_context(|| format!("time `{s}` is too large"));
+    }
+    parse_duration(s)
+}
+
 /// The render-output flags, grouped so the handler stays readable.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct RenderFlags {
     /// Produce a GIF.
     gif: bool,
@@ -328,6 +499,16 @@ struct RenderFlags {
     no_full: bool,
     /// Emit PNG stills at chapter boundaries.
     frames: bool,
+    /// Export a Markdown guide.
+    md: bool,
+    /// Markdown sections list (None = all).
+    md_sections: Option<String>,
+    /// Markdown secret policy (None = mask).
+    md_secrets: Option<String>,
+    /// Export structured JSON.
+    export_json: bool,
+    /// Print the exporter capability table and exit.
+    list_exporters: bool,
     /// Override the video frame rate.
     fps: Option<u32>,
     /// Override the GIF frame rate.
@@ -339,8 +520,81 @@ struct RenderFlags {
 }
 
 impl RenderFlags {
-    /// Whether any output was explicitly requested.
-    fn any(&self) -> bool {
+    /// Build from the shared CLI export arguments.
+    fn from_export(a: &crate::cli::ExportArgs, list_exporters: bool) -> Self {
+        Self {
+            gif: a.gif,
+            mp4: a.mp4,
+            webm: a.webm,
+            av1: a.av1,
+            cast: a.cast,
+            web: a.web,
+            chapters: a.chapters,
+            no_full: a.no_full,
+            frames: a.frames,
+            md: a.md,
+            md_sections: a.md_sections.clone(),
+            md_secrets: a.md_secrets.clone(),
+            export_json: a.export_json,
+            list_exporters,
+            fps: a.fps,
+            gif_fps: a.gif_fps,
+            speed: a.speed,
+            idle_limit: a.idle_limit,
+        }
+    }
+
+    /// The exporter set selected by these flags, in a fixed order.
+    fn exporters(&self) -> Vec<sdoc_render::Exporter> {
+        use sdoc_render::Exporter;
+        let mut v = Vec::new();
+        for (on, e) in [
+            (self.gif, Exporter::Gif),
+            (self.mp4, Exporter::Mp4),
+            (self.webm, Exporter::Webm),
+            (self.av1, Exporter::Av1),
+            (self.cast, Exporter::Cast),
+            (self.web, Exporter::HtmlPlayer),
+            (self.md, Exporter::Markdown),
+            (self.export_json, Exporter::Json),
+        ] {
+            if on {
+                v.push(e);
+            }
+        }
+        v
+    }
+
+    /// Shared exporter options (policy, video overrides, Markdown
+    /// sections) for a given output directory.
+    fn export_options(&self, out: &Path) -> Result<sdoc_render::ExportOptions> {
+        use sdoc_core::redact::SecretPolicy;
+        let markdown_sections = match &self.md_sections {
+            Some(list) => sdoc_render::MarkdownSections::parse(list)?,
+            None => sdoc_render::MarkdownSections::default(),
+        };
+        let secrets = match &self.md_secrets {
+            Some(p) => SecretPolicy::parse(p).map_err(|e| anyhow::anyhow!("{e}"))?,
+            None => SecretPolicy::Mask,
+        };
+        Ok(sdoc_render::ExportOptions {
+            out_dir: out.to_path_buf(),
+            secrets,
+            video: sdoc_render::VideoExport {
+                chapters: self.chapters,
+                no_full: self.no_full,
+                frames: self.frames,
+                fps: self.fps,
+                gif_fps: self.gif_fps,
+                speed: self.speed,
+                idle_limit: self.idle_limit,
+            },
+            markdown_sections,
+        })
+    }
+
+    /// Whether any video/player artifact was requested.
+    fn any_video(&self) -> bool {
         self.gif
             || self.mp4
             || self.webm
@@ -350,18 +604,28 @@ impl RenderFlags {
             || self.chapters
             || self.frames
     }
+
+    /// Whether any output was explicitly requested.
+    fn any(&self) -> bool {
+        self.any_video() || self.md || self.export_json
+    }
 }
 
 /// `screendoc render <id>` — produce derived artifacts.
-fn render(id: &str, flags: RenderFlags, out: &Path) -> Result<i32> {
+fn render(id: Option<&str>, flags: RenderFlags, out: &Path) -> Result<i32> {
+    if flags.list_exporters {
+        print!("{}", sdoc_render::capabilities_table());
+        return Ok(0);
+    }
+    let id = id.ok_or_else(|| anyhow::anyhow!("a session id is required"))?;
+
     let session = Session::open(id)?;
     let cfg = Config::load();
     let mut flags = flags;
-    let any = flags.any();
-    if !any {
+    if !flags.any() {
         let meta = session.read_meta()?;
         if !meta.video {
-            // Journal-only sessions can only export cast / web.
+            // Journal-only sessions can only export cast / web / md / json.
             anyhow::bail!(
                 "session {id} has no video (journal mode); use `screendoc render {id} --cast` or `--web`"
             );
@@ -370,54 +634,281 @@ fn render(id: &str, flags: RenderFlags, out: &Path) -> Result<i32> {
         flags.mp4 = true;
         flags.cast = true;
     }
-    let req = sdoc_render::video::RenderRequest {
-        gif: flags.gif,
-        mp4: flags.mp4,
-        webm: flags.webm,
-        av1: flags.av1,
-        cast: flags.cast,
-        web: flags.web,
-        chapters: flags.chapters,
-        no_full: flags.no_full,
-        frames: flags.frames,
-        fps: flags.fps,
-        gif_fps: flags.gif_fps,
-        speed: flags.speed,
-        idle_limit: flags.idle_limit,
-        out_dir: out.to_path_buf(),
-    };
-    let rendered = sdoc_render::video::render(&session, &req, &cfg)?;
-    if let Some(p) = &rendered.cast {
-        println!("  cast:  {}", p.display().to_string().yellow());
+    let exporters = flags.exporters();
+    if exporters.is_empty() && !flags.chapters && !flags.frames {
+        anyhow::bail!("nothing to render");
     }
-    if let Some(p) = &rendered.web {
-        println!(
-            "  web:   {} (self-contained: open directly, no server needed)",
-            p.display().to_string().yellow()
-        );
+    let opts = flags.export_options(out)?;
+
+    let report = sdoc_render::export(&session, &exporters, &opts, &cfg)?;
+    print_export_report(&report);
+    if let Some(e) = report.error() {
+        return Err(e);
     }
-    if let Some(p) = &rendered.gif {
-        println!("  gif:   {}", p.display().to_string().yellow());
-    }
-    if let Some(p) = &rendered.mp4 {
-        println!("  mp4:   {}", p.display().to_string().yellow());
-    }
-    if let Some(p) = &rendered.webm {
-        println!("  webm:  {}", p.display().to_string().yellow());
-    }
-    if let Some(p) = &rendered.av1 {
-        println!("  av1:   {}", p.display().to_string().yellow());
-    }
-    for p in &rendered.chapter_videos {
-        println!("  chap:  {}", p.display().to_string().yellow());
-    }
-    for p in &rendered.frames {
-        println!("  frame: {}", p.display().to_string().yellow());
+    // Surface degenerate recordings early: a session that captured no
+    // terminal output will render to a blank video.
+    if flags.gif || flags.mp4 || flags.webm || flags.av1 {
+        let cast_text = session.read_cast_text()?;
+        let evs = sdoc_render::frame::parse_cast(&cast_text).unwrap_or_default();
+        if !evs.iter().any(|e| e.ty == "o") {
+            println!(
+                "{}",
+                "⚠ no terminal output was captured — rendered videos will show a blank terminal"
+                    .yellow()
+            );
+        }
     }
     Ok(0)
 }
 
-/// `screendoc play <id>` — replay a session's cast in this terminal.
+/// Print artifacts and warnings of an export report.
+fn print_export_report(report: &sdoc_render::ExportReport) {
+    for a in &report.artifacts {
+        println!("  {:<13} {}", format!("{}:", a.kind), a.path.display().to_string().yellow());
+    }
+    for w in &report.warnings {
+        println!("{}", format!("⚠ {w}").yellow());
+    }
+    for f in &report.failures {
+        println!("{}", format!("✗ {}: {}", f.exporter.name(), f.error).red());
+    }
+}
+
+/// `screendoc diff <a> <b> [--output] [--ignore-volatile] [--secrets P] [--json]`.
+///
+/// Deterministic comparison; exit 0 identical, 1 different, 2 error.
+fn diff(
+    a: &str,
+    b: &str,
+    output: bool,
+    ignore_volatile: bool,
+    secrets: Option<&str>,
+    json: bool,
+) -> Result<i32> {
+    use sdoc_core::compare::{CompareOptions, compare};
+    use sdoc_core::redact::SecretPolicy;
+    let run = (|| -> Result<sdoc_core::Comparison> {
+        let sa = Session::open(a)?;
+        let sb = Session::open(b)?;
+        let opts = CompareOptions {
+            compare_output: output,
+            ignore_volatile,
+            secrets: match secrets {
+                Some(p) => SecretPolicy::parse(p).map_err(|e| anyhow::anyhow!("{e}"))?,
+                None => SecretPolicy::Mask,
+            },
+        };
+        Ok(compare(&sa, &sb, &opts)?)
+    })();
+    let c = match run {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("diff failed: {e:#}");
+            return Ok(2);
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&c.to_json())?);
+    } else {
+        println!("{} comparing {} with {}", "●".red(), c.a.bold(), c.b.bold());
+        for cmd in &c.commands.only_a {
+            println!("{} {}", "-".red(), cmd);
+        }
+        for cmd in &c.commands.only_b {
+            println!("{} {}", "+".green(), cmd);
+        }
+        println!("  {} command(s) common", c.commands.common);
+        if output {
+            println!(
+                "  output: {} same, {} only in A, {} only in B",
+                c.output_summary.same, c.output_summary.only_a, c.output_summary.only_b
+            );
+            let mut shown = 0usize;
+            for line in &c.output {
+                if line.tag == sdoc_core::compare::DiffTag::Same {
+                    continue;
+                }
+                if shown == 200 {
+                    println!("  … more differing lines omitted");
+                    break;
+                }
+                println!("{} {}", line.tag.marker(), line.text);
+                shown += 1;
+            }
+        }
+        for n in &c.notes {
+            println!("  {}", format!("note: {n}").dimmed());
+        }
+        if c.redaction.total() > 0 {
+            println!(
+                "  {}",
+                format!("{} likely secret match(es) masked in this output", c.redaction.total())
+                    .yellow()
+            );
+        }
+    }
+    Ok(if c.identical() { 0 } else { 1 })
+}
+
+/// `screendoc export ...` — batch export, optionally watching.
+#[allow(clippy::too_many_arguments)]
+fn export_batch(
+    ids: &[String],
+    flags: &RenderFlags,
+    all: bool,
+    include_unfinished: bool,
+    template: &str,
+    watch: bool,
+    watch_interval: &str,
+    json: bool,
+    out: &Path,
+) -> Result<i32> {
+    use crate::batch::{WatchState, session_out_dir};
+    let cfg = Config::load();
+    let mut flags = flags.clone();
+    if !flags.any() {
+        flags.gif = true;
+        flags.mp4 = true;
+        flags.cast = true;
+    }
+    let exporters = flags.exporters();
+    let base_opts = flags.export_options(out)?;
+    let poll = parse_duration(watch_interval)?;
+    if watch && ids.is_empty() && !all {
+        anyhow::bail!("--watch needs --all or explicit session ids");
+    }
+    if ids.is_empty() && !all {
+        anyhow::bail!("give session ids, or --all");
+    }
+    let mut watch_state = WatchState::new();
+    let mut total_failed = 0usize;
+    let mut first = true;
+    loop {
+        let mut unresolved = Vec::new();
+        let metas: Vec<Meta> = if !ids.is_empty() {
+            // One bad id must not lose the others' exports.
+            ids.iter()
+                .filter_map(|id| match Session::open(id).and_then(|s| s.read_meta()) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        unresolved.push(serde_json::json!({
+                            "session": id, "error": format!("{e:#}")
+                        }));
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Session::list()?
+        };
+        let mut exported = Vec::new();
+        let mut failed = unresolved;
+        let mut skipped = Vec::new();
+        for meta in &metas {
+            let state = meta.state();
+            if !include_unfinished && state.needs_recovery() {
+                skipped.push(serde_json::json!({"session": meta.id, "reason": state.to_string()}));
+                continue;
+            }
+            if watch && !watch_state.should_export(meta) {
+                continue;
+            }
+            // One session's setup failure must not lose the others.
+            let setup: Result<(Session, std::path::PathBuf)> = (|| {
+                let session = Session::open(&meta.id)?;
+                let dir = session_out_dir(out, template, meta)?;
+                Ok((session, dir))
+            })();
+            let (session, dir) = match setup {
+                Ok(v) => v,
+                Err(e) => {
+                    if watch {
+                        watch_state.mark_failed(&meta.id);
+                    }
+                    failed.push(serde_json::json!({"session": meta.id, "error": format!("{e:#}")}));
+                    continue;
+                }
+            };
+            let mut opts = base_opts.clone();
+            opts.out_dir = dir.clone();
+            match sdoc_render::export(&session, &exporters, &opts, &cfg) {
+                Ok(report) => {
+                    let artifacts: Vec<String> =
+                        report.artifacts.iter().map(|a| a.path.display().to_string()).collect();
+                    if let Some(e) = report.error() {
+                        if watch {
+                            watch_state.mark_failed(&meta.id);
+                        }
+                        failed.push(
+                            serde_json::json!({"session": meta.id, "error": format!("{e:#}")}),
+                        );
+                    } else {
+                        exported.push(serde_json::json!({
+                            "session": meta.id,
+                            "dir": dir.display().to_string(),
+                            "artifacts": artifacts,
+                            "warnings": report.warnings,
+                        }));
+                    }
+                }
+                Err(e) => {
+                    if watch {
+                        watch_state.mark_failed(&meta.id);
+                    }
+                    failed.push(serde_json::json!({"session": meta.id, "error": format!("{e:#}")}));
+                }
+            }
+        }
+        total_failed += failed.len();
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "batch": if first { 1 } else { 0 },
+                    "exported": exported,
+                    "failed": failed,
+                    "skipped": skipped,
+                })
+            );
+        } else {
+            for e in &exported {
+                println!(
+                    "{} {} → {} ({} artifact(s))",
+                    "✓".green().bold(),
+                    e["session"].as_str().unwrap_or("").bold(),
+                    e["dir"].as_str().unwrap_or(""),
+                    e["artifacts"].as_array().map(|a| a.len()).unwrap_or(0)
+                );
+            }
+            for f in &failed {
+                println!(
+                    "{} {}: {}",
+                    "✗".red().bold(),
+                    f["session"].as_str().unwrap_or("").bold(),
+                    f["error"].as_str().unwrap_or("")
+                );
+            }
+            for k in &skipped {
+                println!(
+                    "{} {}: skipped ({})",
+                    "–".dimmed(),
+                    k["session"].as_str().unwrap_or(""),
+                    k["reason"].as_str().unwrap_or("")
+                );
+            }
+        }
+        first = false;
+        if !watch {
+            break;
+        }
+        if sdoc_core::signal::flag().load(Ordering::SeqCst) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(poll));
+    }
+    Ok(if total_failed == 0 { 0 } else { 1 })
+}
+
 fn play(id: &str, speed: f64, fast: bool, from: Option<f64>, to: Option<f64>) -> Result<i32> {
     let session = Session::open(id)?;
     let cast_text = session.read_cast_text()?;
@@ -488,6 +979,7 @@ fn import(file: &Path, title: &Option<String>, json: bool) -> Result<i32> {
     let id = sdoc_core::session::new_session_id();
     let meta = sdoc_core::Meta {
         id: id.clone(),
+        lifecycle: None,
         started_unix_ms: sdoc_core::session::now_unix_ms(),
         shell: None,
         cwd: None,
@@ -497,15 +989,22 @@ fn import(file: &Path, title: &Option<String>, json: bool) -> Result<i32> {
         duration_ms: Some((last * 1000.0) as u64),
         title: title.clone(),
         group: None,
+        event_schema: None,
+        git: None,
     };
     let session = sdoc_core::Session::create(&meta)?;
+    // Enter finalization before writing content: if any write fails, the
+    // guard marks the session recovery_required instead of leaving a
+    // half-written session that looks merely "recording".
+    let guard = session.begin_finalize()?;
 
     // Rewrite the (possibly v3) cast into screendoc's v2 byte stream.
     let mut writer = sdoc_core::CastWriter::new(&session.cast_path(), size)?;
     for ev in &parsed.events {
         let at_ms = (ev.t * 1000.0) as u64;
         match ev.ty.as_str() {
-            "o" | "i" => writer.output(at_ms, &ev.data)?,
+            "o" => writer.output(at_ms, &ev.data)?,
+            "i" => writer.input(at_ms, &ev.data)?,
             "r" => {
                 if let Some((c, r)) = sdoc_render::video::parse_resize(&ev.data) {
                     writer.resize(at_ms, sdoc_core::Size { cols: c, rows: r })?;
@@ -529,6 +1028,8 @@ fn import(file: &Path, title: &Option<String>, json: bool) -> Result<i32> {
     }
     let at_ms = (last * 1000.0) as u64;
     session.append_event(&Event::SessionEnd { at_ms, reason: "imported".into() })?;
+    session.seal()?;
+    guard.commit()?;
 
     if json {
         println!("{}", serde_json::json!({ "id": id }));
@@ -791,16 +1292,22 @@ fn redact(
                 "total": summary.total(),
                 "cast_replacements": summary.cast_replacements,
                 "event_replacements": summary.event_replacements,
+                "marker_replacements": summary.marker_replacements,
+                "meta_replacements": summary.meta_replacements,
+                "files_inspected": summary.files_inspected,
                 "by_rule": summary.by_rule,
             })
         );
     } else {
         println!(
-            "{} masked {} cast occurrence(s), {} event occurrence(s) in {}.",
+            "{} masked {} cast, {} event, {} marker, {} metadata occurrence(s) in {} ({} file(s) inspected).",
             "✓".green().bold(),
             summary.cast_replacements,
             summary.event_replacements,
-            id.bold()
+            summary.marker_replacements,
+            summary.meta_replacements,
+            id.bold(),
+            summary.files_inspected.len()
         );
         for hit in &summary.by_rule {
             if hit.rule == "pattern" {
@@ -971,11 +1478,242 @@ fn stop(session: &Option<String>) -> Result<i32> {
         if finalized.duration_ms.is_none() {
             finalized.duration_ms = Some(at_ms);
         }
-        sess.save_meta(&finalized)?;
+        let guard = sess.begin_finalize()?;
+        sess.save_finalizing_meta(&finalized)?;
+        sess.seal()?;
+        guard.commit()?;
         Session::clear_active(sess.id())?;
     }
     println!("{} session {} stopped.", "✓".green().bold(), sess.id().bold());
     Ok(0)
+}
+
+/// `screendoc validate <id> [--json]`.
+///
+/// Checks meta, events, markers and cast against the documented schema
+/// (`docs/event-schema.md`). Exit codes: 0 valid, 1 issues, 2 unreadable.
+fn validate(id: &str, json: bool) -> Result<i32> {
+    let issues = match Session::open(id).and_then(|s| sdoc_core::validate_session(&s)) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("validate failed: {e:#}");
+            return Ok(2);
+        }
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "session": id,
+                "schema_version": sdoc_core::event::EVENT_SCHEMA_VERSION,
+                "valid": issues.is_empty(),
+                "issues": issues.iter().map(|i| serde_json::json!({
+                    "file": i.file,
+                    "line": i.line,
+                    "problem": i.problem,
+                })).collect::<Vec<_>>(),
+            })
+        );
+    } else if issues.is_empty() {
+        println!(
+            "{} session {} matches schema v{}.",
+            "✓".green().bold(),
+            id.bold(),
+            sdoc_core::event::EVENT_SCHEMA_VERSION
+        );
+    } else {
+        println!("{} {} issue(s) in {}:", "✗".red().bold(), issues.len(), id.bold());
+        for i in &issues {
+            println!("  {i}");
+        }
+    }
+    Ok(if issues.is_empty() { 0 } else { 1 })
+}
+
+/// `screendoc inspect <id> [--rules FILE] [--pattern RE] [--apply] [--json]`.
+///
+/// Read-only secret preflight. Exit codes: 0 no findings, 1 findings,
+/// 2 scan error (bad session, invalid regex, unreadable rules file).
+#[allow(clippy::fn_params_excessive_bools)]
+fn inspect(
+    id: &str,
+    secret: bool,
+    rules_file: Option<&Path>,
+    pattern: Option<&str>,
+    apply: bool,
+    yes: bool,
+    json: bool,
+) -> Result<i32> {
+    use sdoc_core::inspect::inspect_session;
+    use sdoc_core::redact::{CompiledRule, parse_rules_file, redact_session_rules, secret_rules};
+
+    let scanned = (|| -> Result<(InspectReport, Vec<CompiledRule>, Session)> {
+        let mut rules: Vec<CompiledRule> = Vec::new();
+        if secret {
+            rules.extend(secret_rules());
+        }
+        if let Some(f) = rules_file {
+            let text = std::fs::read_to_string(f)
+                .with_context(|| format!("failed to read rules file {}", f.display()))?;
+            rules.extend(parse_rules_file(&text)?);
+        }
+        if let Some(p) = pattern {
+            rules.push(CompiledRule {
+                name: "pattern".into(),
+                re: sdoc_core::redact::compile_pattern(p)
+                    .map_err(|e| anyhow::anyhow!("invalid pattern `{p}`: {e}"))?,
+                replacement: "***".into(),
+            });
+        }
+        if rules.is_empty() {
+            anyhow::bail!("nothing to scan for: drop --no-secret, or give --rules/--pattern");
+        }
+        let session = Session::open(id)?;
+        let report = inspect_session(&session, &rules)?;
+        Ok((report, rules, session))
+    })();
+
+    let (report, rules, session) = match scanned {
+        Ok(v) => v,
+        Err(e) => {
+            // Scan errors get their own exit code (2) so scripts can tell
+            // them apart from findings (1).
+            eprintln!("inspect failed: {e:#}");
+            return Ok(2);
+        }
+    };
+
+    let mut applied = false;
+    if apply && !report.findings.is_empty() {
+        if !yes {
+            print!("Apply redaction with {} rule(s) to {id} (irreversible)? [y/N] ", rules.len());
+            std::io::stdout().flush()?;
+            let mut a = String::new();
+            std::io::stdin().read_line(&mut a)?;
+            if !a.trim().eq_ignore_ascii_case("y") {
+                println!("{}", "aborted.".dimmed());
+                return Ok(1);
+            }
+        }
+        let summary = redact_session_rules(&session, &rules)?;
+        applied = true;
+        if !json {
+            println!(
+                "{} masked {} occurrence(s) in {}.",
+                "✓".green().bold(),
+                summary.total(),
+                id.bold()
+            );
+        }
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report.to_json(applied))?);
+    } else {
+        println!(
+            "{} scanned {} ({} rule(s), {})",
+            "●".red(),
+            report.session.bold(),
+            report.rules.len(),
+            if report.encrypted { "encrypted" } else { "plaintext" }
+        );
+        for f in &report.findings {
+            println!("  {}:{} {:<10} [{}] {}", f.file, f.line, f.field, f.rule, f.preview);
+        }
+        if report.findings.is_empty() {
+            println!("{} no findings.", "✓".green().bold());
+        } else {
+            println!("{} {} finding(s).", "✗".red().bold(), report.findings.len());
+            if !applied {
+                let mut cmd = format!("screendoc inspect {id}");
+                if !secret {
+                    cmd.push_str(" --no-secret");
+                }
+                if let Some(f) = rules_file {
+                    cmd.push_str(&format!(" --rules {}", f.display()));
+                }
+                if let Some(p) = pattern {
+                    cmd.push_str(&format!(" --pattern '{p}'"));
+                }
+                cmd.push_str(" --apply --yes");
+                println!("  apply with: {}", cmd.yellow());
+            }
+        }
+        for l in &report.limitations {
+            println!("  {}", format!("note: {l}").dimmed());
+        }
+    }
+    if applied || report.findings.is_empty() { Ok(0) } else { Ok(1) }
+}
+
+/// `screendoc recover [id] [--dry-run] [--json]`.
+///
+/// Without an id: list sessions needing recovery. With an id: validate every
+/// content file, back up and repair what is safely interpretable, and correct
+/// the lifecycle state. Never fabricates data.
+fn recover(id: Option<&str>, dry_run: bool, force: bool, json: bool) -> Result<i32> {
+    let Some(id) = id else {
+        let needing: Vec<Meta> =
+            Session::list()?.into_iter().filter(|m| m.state().needs_recovery()).collect();
+        if json {
+            println!("{}", serde_json::to_string_pretty(&needing)?);
+        } else if needing.is_empty() {
+            println!("{}", "no sessions need recovery.".dimmed());
+        } else {
+            for m in &needing {
+                println!("{} {} [{}]", m.id.bold(), m.title.clone().unwrap_or_default(), m.state());
+            }
+            println!("{}", "recover one with: screendoc recover <id>".dimmed());
+        }
+        return Ok(0);
+    };
+    let session = Session::open(id)?;
+    let report = session.recover(dry_run, force)?;
+    if json {
+        let files: Vec<serde_json::Value> = report
+            .files
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "file": f.file,
+                    "action": f.action.to_string(),
+                    "detail": f.detail,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "id": report.id,
+                "dry_run": report.dry_run,
+                "lifecycle_before": report.lifecycle_before.to_string(),
+                "lifecycle_after": report.lifecycle_after.to_string(),
+                "changed": report.changed(),
+                "files": files,
+                "backups": report.backups.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+            })
+        );
+        return Ok(0);
+    }
+    println!(
+        "{} session {} (state: {} -> {})",
+        if report.changed() { "●".yellow() } else { "✓".green() },
+        report.id.bold(),
+        report.lifecycle_before,
+        report.lifecycle_after
+    );
+    for f in &report.files {
+        println!("  {:<14} {:<14} {}", f.file, f.action.to_string(), f.detail);
+    }
+    for b in &report.backups {
+        println!("  backup: {}", b.display().to_string().dimmed());
+    }
+    if dry_run && report.changed() {
+        println!("{}", "dry run: nothing was changed.".dimmed());
+    }
+    // A corrupt file that was left untouched is still a problem.
+    let corrupt = report.files.iter().any(|f| f.action == sdoc_core::RecoveryAction::Corrupt);
+    Ok(if corrupt { 1 } else { 0 })
 }
 
 /// `screendoc list`.
@@ -987,27 +1725,28 @@ fn list(json: bool, csv: bool) -> Result<i32> {
     }
     if metas.is_empty() {
         if csv {
-            println!("id,started_unix_ms,duration_ms,commands,mode,title,encrypted");
+            println!("id,started_unix_ms,duration_ms,commands,mode,title,encrypted,state");
         } else {
             println!("{}", "no sessions recorded yet.".dimmed());
         }
         return Ok(0);
     }
     if csv {
-        println!("id,started_unix_ms,duration_ms,commands,mode,title,encrypted");
+        println!("id,started_unix_ms,duration_ms,commands,mode,title,encrypted,state");
         for m in &metas {
             let cmds = command_count(m);
             let enc = encrypted_mark(m);
             let title = m.title.clone().unwrap_or_default().replace(',', " ");
             println!(
-                "{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{}",
                 m.id,
                 m.started_unix_ms,
                 m.duration_ms.unwrap_or(0),
                 cmds,
                 mode_str(m.mode),
                 title,
-                enc
+                enc,
+                m.state()
             );
         }
         return Ok(0);
@@ -1021,7 +1760,13 @@ fn list(json: bool, csv: bool) -> Result<i32> {
         let cmds = command_count(m);
         let dur = m.duration_ms.map(fmt_duration).unwrap_or_else(|| "…".into());
         let title = m.title.clone().unwrap_or_default();
-        let id = format!("{}{}", truncate(&m.id, 24), encrypted_mark(m));
+        let state = m.state();
+        let flag = if state == sdoc_core::Lifecycle::Finalized {
+            String::new()
+        } else {
+            format!(" [{}]", state)
+        };
+        let id = format!("{}{}{}", truncate(&m.id, 24), encrypted_mark(m), flag);
         let line = format!(
             "{:<24} {:>8} {:>8} {:>6} {:<8} {}",
             id,
@@ -1109,6 +1854,10 @@ fn status(json: bool) -> Result<i32> {
             if meta.video { "with" } else { "without" },
             meta.title.clone().unwrap_or_else(|| "(untitled)".to_string())
         );
+        println!("  state:   {}", meta.state());
+        if let Some(git) = &meta.git {
+            println!("  git:     {}", git.summary());
+        }
     }
     Ok(0)
 }
@@ -1139,7 +1888,18 @@ fn doctor(json: bool) -> Result<i32> {
     let shell = find_in_path("bash").is_some();
     let cfg_path = sdoc_core::Config::path();
     let data = sdoc_core::session::data_root();
-    let sessions = Session::list()?.len();
+    let metas = Session::list()?;
+    let sessions = metas.len();
+    let needing: Vec<String> = metas
+        .iter()
+        .filter(|m| m.state().needs_recovery())
+        .map(|m| format!("{} ({})", m.id, m.state()))
+        .collect();
+    let storage = sdoc_core::session::audit_storage();
+    // A store that cannot be read is not a pass; audit_storage returns no
+    // findings both for "clean" and "inaccessible", so check separately.
+    let store_readable =
+        std::fs::read_dir(sdoc_core::session::data_root()).map(|_| true).unwrap_or(false);
     if json {
         println!(
             "{}",
@@ -1151,6 +1911,15 @@ fn doctor(json: bool) -> Result<i32> {
                 "config_path": cfg_path.map(|p| p.to_string_lossy().to_string()),
                 "data_root": data.to_string_lossy(),
                 "sessions": sessions,
+                "sessions_needing_recovery": needing,
+                "storage_issues": storage
+                    .iter()
+                    .map(|f| serde_json::json!({
+                        "path": f.path.to_string_lossy(),
+                        "problem": f.problem,
+                        "fix": f.fix,
+                    }))
+                    .collect::<Vec<_>>(),
             })
         );
         return Ok(0);
@@ -1164,6 +1933,28 @@ fn doctor(json: bool) -> Result<i32> {
     );
     println!("  data:    {}", data.to_string_lossy());
     println!("  sessions: {sessions}");
+    if needing.is_empty() {
+        print_check("session states", true);
+    } else {
+        print_check("session states", false);
+        for n in &needing {
+            println!("  {n}: run `screendoc recover <id>` after reviewing it");
+        }
+    }
+    if !store_readable {
+        print_check("storage permissions", false);
+        println!(
+            "  {}: the session store cannot be inspected (permissions?)",
+            sdoc_core::session::data_root().display()
+        );
+    } else if storage.is_empty() {
+        print_check("storage permissions", true);
+    } else {
+        print_check("storage permissions", false);
+        for finding in &storage {
+            println!("  {finding}");
+        }
+    }
 
     // Platform-specific remediation, because the same miss means different
     // things on each OS.

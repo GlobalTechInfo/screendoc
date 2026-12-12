@@ -35,3 +35,18 @@ directory is touched.
 Each script ends with assertions (file existence, non-zero size, dimensions
 where cheap to check) so that `./run-all.sh` doubles as an end-to-end smoke
 test of the release pipeline's artifacts.
+
+## Cookbook
+
+[`docs/cookbook.md`](../docs/cookbook.md) pairs the runnable scripts above
+with task-oriented recipes (installation capture, debugging session,
+README demo, Markdown docs, CI job, batch export, structured output, Git
+context, run comparison).
+
+## CI recording
+
+[`ci/ci-record.sh`](ci/ci-record.sh) records CI steps and exports a
+sanitized report; [`ci/github-actions.yml`](ci/github-actions.yml) and
+[`ci/gitlab-ci.yml`](ci/gitlab-ci.yml) show how to wire it into a pipeline.
+See [docs/ci.md](../docs/ci.md) for secrets, retention and access-control
+guidance.

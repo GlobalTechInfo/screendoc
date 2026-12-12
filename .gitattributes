@@ -1,5 +1,7 @@
 # Keep Windows line endings consistent in docs; treat binaries as binary.
 *.md text
+# Generated CLI reference: byte-compared in CI, so always LF.
+docs/cli-reference.md text eol=lf
 *.rs text
 *.sh text eol=lf
 *.toml text

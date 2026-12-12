@@ -30,13 +30,15 @@ run() { # run NAME CMD...
 
 step "fmt" bash -c "cargo fmt --all -- --check"
 
+step "docs (links, navigation, version)" scripts/docs-check.sh
+
 step "clippy -D warnings" cargo clippy --workspace --all-targets -- -D warnings
 
 step "test (all)" cargo test --workspace
 
 step "script lint (shellcheck)" bash -c '
   if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck -S warning scripts/*.sh
+    shellcheck -S warning scripts/*.sh examples/*.sh examples/ci/*.sh
   else
     echo "  (skipped: shellcheck not installed — CI enforces it)"
   fi'

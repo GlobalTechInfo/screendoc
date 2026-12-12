@@ -101,9 +101,17 @@ pub fn start(target: Option<&str>, encrypt: bool) -> Result<TmuxRecorder> {
         bail!("tmux target `{resolved}` not found: {stderr}");
     }
     let (cols, rows) = parse_pane_size(&String::from_utf8_lossy(&probe.stdout))?;
+    let pane_cwd = std::process::Command::new(&tmux)
+        .args(["display-message", "-p", "-t", &resolved, "#{pane_current_path}"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|p| !p.is_empty());
 
     let meta = Meta {
         id: new_session_id(),
+        lifecycle: None,
         started_unix_ms: now_unix_ms(),
         shell: None,
         cwd: None,
@@ -111,14 +119,35 @@ pub fn start(target: Option<&str>, encrypt: bool) -> Result<TmuxRecorder> {
         video: true,
         pane_target: Some(resolved.clone()),
         duration_ms: None,
-        title: Some(format!("tmux {resolved}")),
+        // The pane target is already in `pane_target`; for encrypted
+        // sessions the title stays out of the plaintext metadata.
+        title: if encrypt { None } else { Some(format!("tmux {resolved}")) },
         group: None,
+        event_schema: None,
+        // The pane's directory, not the recorder's (they can differ).
+        git: sdoc_core::git::capture(pane_cwd.as_deref().map(std::path::Path::new)),
     };
     let session = if encrypt { Session::create_encrypted(&meta)? } else { Session::create(&meta)? };
     session.set_active()?;
 
     let raw_path = session.dir().join("raw.bin");
-    File::create(&raw_path)?;
+    {
+        // Owner-only: this is the live pane capture, plaintext even for
+        // encrypted sessions (tmux writes it), removed on a clean stop.
+        #[cfg(unix)]
+        let f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&raw_path)?
+        };
+        #[cfg(not(unix))]
+        let f = File::create(&raw_path)?;
+        drop(f);
+    }
     let raw = OpenOptions::new().read(true).open(&raw_path)?;
 
     let pipe_cmd =
@@ -375,8 +404,14 @@ impl TmuxRecorder {
         let meta = self.session.read_meta()?;
         let mut finalized = meta;
         finalized.duration_ms = Some(end_ms);
-        self.session.save_meta(&finalized)?;
+        let guard = self.session.begin_finalize()?;
+        self.session.save_finalizing_meta(&finalized)?;
+        self.session.seal()?;
         self.cast.finish()?;
+        guard.commit()?;
+        // The raw capture is plaintext; delete it only now that the cast was
+        // persisted (a failed write keeps it for recovery).
+        let _ = std::fs::remove_file(self.session.dir().join("raw.bin"));
         Session::clear_active(self.session.id())?;
 
         Ok(TmuxSummary { session: self.session, commands })
