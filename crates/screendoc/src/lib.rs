@@ -7,6 +7,7 @@
 /// The CLI argument model (clap derive).
 /// Minimal ANSI color output (replaces the colored crate).
 pub mod ansi;
+pub mod batch;
 /// CLI argument parsing.
 pub mod cli;
 /// Subcommand handlers.

@@ -1,0 +1,30 @@
+# Gitleaks configuration.
+#
+# The repository contains deliberate fake credentials in tests and
+# examples (redaction fixtures, e2e assertions). Every allowlist entry
+# below is reviewed and narrow: it matches a known fixture, not a
+# directory or a generic pattern.
+#
+# Uses the singular `[allowlist]` table: the gitleaks version pinned by the
+# CI action (8.24.3) ignores the newer global `[[allowlists]]` syntax.
+#
+# Run locally: gitleaks detect --source . (or `gitleaks git`).
+#
+# Residual risk: a path allowlist would also hide a *real* credential
+# committed to an allowed file. These files are test-only and reviewed;
+# keep the list minimal.
+title = "screendoc"
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic credentials in tests/examples, the PGP public key, vendored code and build output"
+paths = [
+  '''PGP-KEY\.asc$''',
+  '''crates/sdoc-core/src/redact\.rs$''',
+  '''crates/sdoc-core/src/inspect\.rs$''',
+  '''crates/screendoc/tests/e2e\.rs$''',
+  '''examples/02-chapters-redact\.sh$''',
+  '''crates/sdoc-render/static/xterm/''',
+  '''^target/''',
+]

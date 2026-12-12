@@ -1,0 +1,3 @@
+{"ts_unix_ms":1700000000000,"marker":{"k":"cmd_start","seq":1,"command":"cargo test"}}
+{"ts_unix_ms":1700000000500,"marker":{"k":"cmd_end","seq":1,"exit_code":0}}
+{"ts_unix_ms":1700000000600,"marker":{"k":"chapter","title":"note"}}

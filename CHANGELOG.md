@@ -4,6 +4,66 @@ All notable changes to this project are documented in this file, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-11
+
+Security, reliability, product and documentation work from the
+engineering roadmap.
+
+### Added
+
+- `inspect`: read-only secret preflight before sharing (masked previews,
+  per-file/field/line locations, JSON, exit codes 0/1/2).
+- `recover`: list and repair sessions left unfinished by a crash, with
+  `--dry-run`/`--json`; originals are backed up and nothing is fabricated.
+- `stats`: local session analytics (commands, failures, exit codes, idle
+  estimate, activity bins) with JSON output.
+- `diff`: deterministic comparison of two sessions (commands, normalized
+  output, optional volatile-token ignoring, JSON).
+- `export`: batch export with per-session naming templates and `--watch`.
+- `bookmark`: timestamped annotations, shown on the player timeline and in
+  the Markdown export.
+- `validate`: check a session against the documented format schema.
+- `render --md` (Markdown guide + manifest), `--export-json` and
+  `--list-exporters`; a reusable exporter architecture with one shared
+  session view and secret policy.
+- A versioned public session schema (`event_schema` in `meta.json`),
+  `docs/event-schema.json`-style documentation, fixtures and a validation
+  tool.
+- Local Git context (repository name, branch, commit, dirty state) in
+  session metadata; `SCREENDOC_NO_GIT` opts out.
+- Explicit session lifecycle states in `meta.json`.
+- Encrypted format v2 (`SDOC2ENC`): sequence-numbered, file-bound
+  authenticated records plus a completion manifest; legacy `SDOC1ENC`
+  files stay readable.
+- CI recording example (`examples/ci/`), a cookbook, and a documentation
+  link/navigation check (`scripts/docs-check.sh`).
+
+### Changed
+
+- Wrapper-mode `record` propagates the recorded command's exit code
+  (CI-safe); interrupted recordings print a warning and exit 130.
+- SIGTERM and SIGHUP now finalize a recording in order, like Ctrl-C.
+- Session and key creation are atomic and owner-only from the first byte;
+  each metadata, marker and redaction file rewrite is atomic (temp file +
+  rename).
+- The web player gained an interactive timeline, search, copy-command
+  controls and accessibility improvements.
+
+### Fixed
+
+- Empty encrypted files no longer fail to decrypt.
+- Cast timestamps written as strings are handled by analytics.
+- CR-overwritten lines are normalized in Markdown/analytics.
+
+### Security
+
+- Dependency updates for published advisories: `serde_json` 1.0.157
+  (RUSTSEC-2026-0649, -0650, -0659), `url` 2.5.9 (RUSTSEC-2026-0592),
+  plus non-yanked `serde` 1.0.230, `pin-project-lite` 0.2.19,
+  `owned_ttf_parser` 0.25.3 and `ab_glyph` 0.2.33.
+- CI: gitleaks secret scanning, CodeQL, SHA-pinned actions and minimal
+  workflow permissions.
+
 ## [0.4.3] - 2026-11-19
 
 ### Fixed

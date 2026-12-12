@@ -25,14 +25,23 @@ pub struct RedactSummary {
     pub cast_replacements: usize,
     /// Matches replaced in the structured event log.
     pub event_replacements: usize,
+    /// Matches replaced in the marker log (command text, chapter titles).
+    pub marker_replacements: usize,
+    /// Matches replaced in session metadata (title, group, cwd).
+    pub meta_replacements: usize,
+    /// Files inspected by this pass, in order.
+    pub files_inspected: Vec<String>,
     /// Per-rule hit counts (empty for single-pattern redaction).
     pub by_rule: Vec<RuleHit>,
 }
 
 impl RedactSummary {
-    /// Total replacements across both logs.
+    /// Total replacements across every persisted text field.
     pub fn total(&self) -> usize {
-        self.cast_replacements + self.event_replacements
+        self.cast_replacements
+            + self.event_replacements
+            + self.marker_replacements
+            + self.meta_replacements
     }
 }
 
@@ -65,8 +74,19 @@ pub fn redact_segments(
     Ok(mask_segments(input, &re, replacement))
 }
 
-/// Redact a session in place: rewrite `raw.cast` and `events.jsonl` so that
-/// every occurrence of the pattern is replaced.
+/// Redact a session in place: rewrite every persisted text field that can
+/// carry terminal-derived or user-provided text.
+///
+/// Covered (see [`redact_session_rules`]):
+/// - `raw.cast`: the payload of `o`/`i` events (ANSI segments skipped).
+/// - `events.jsonl`: `command`, `title` (chapter), `reason` (end reason).
+/// - `markers.jsonl`: command text and chapter titles.
+/// - `meta.json`: `title`, `group`, `cwd` (shell names are not masked).
+///
+/// Excluded by policy: `encrypted` (empty sidecar), frame images under
+/// `frames/` (binary renders, rederived), and the session id/directory
+/// name (an opaque identifier, not content). Rendered artifacts are not
+/// rewritten: re-render after redacting.
 ///
 /// The regular expression is applied only inside printable text segments —
 /// ANSI/escape sequences pass through untouched, so the terminal stream
@@ -93,8 +113,13 @@ pub fn redact_session(
 pub fn redact_session_rules(session: &Session, rules: &[CompiledRule]) -> Result<RedactSummary> {
     let mut summary = RedactSummary::default();
 
-    // Raw cast (asciinema v2): mask the payload of o/i/r events only.
+    // Every rewrite below goes through Session's private, symlink-safe
+    // writers (remove + recreate 0600), so a failure cannot leave the
+    // file world-readable or clobber an unrelated file via a symlink.
+
+    // Raw cast (asciinema v2): mask the payload of o/i events only.
     // Decryption for encrypted sessions is transparent.
+    summary.files_inspected.push("raw.cast".into());
     let cast_text = session.read_cast_text()?;
     let mut out = String::new();
     for line in cast_text.lines() {
@@ -123,7 +148,8 @@ pub fn redact_session_rules(session: &Session, rules: &[CompiledRule]) -> Result
     }
     session.write_cast_text(&out)?;
 
-    // Event log: mask command text and chapter titles.
+    // Event log: mask command text, chapter titles and the end reason.
+    summary.files_inspected.push("events.jsonl".into());
     let ev_text = session.read_events_text()?;
     let mut out = String::new();
     for line in ev_text.lines() {
@@ -139,11 +165,13 @@ pub fn redact_session_rules(session: &Session, rules: &[CompiledRule]) -> Result
                     add_by_rule(&mut summary.by_rule, &counts);
                     *c = masked;
                 }
-                if let Some(Value::String(t)) = obj.get_mut("title") {
-                    let (masked, counts) = mask_rules(t, rules);
-                    summary.event_replacements += total_of(&counts);
-                    add_by_rule(&mut summary.by_rule, &counts);
-                    *t = masked;
+                for field in ["title", "reason"] {
+                    if let Some(Value::String(t)) = obj.get_mut(field) {
+                        let (masked, counts) = mask_rules(t, rules);
+                        summary.event_replacements += total_of(&counts);
+                        add_by_rule(&mut summary.by_rule, &counts);
+                        *t = masked;
+                    }
                 }
             }
             out.push_str(&serde_json::to_string(&v).expect("valid JSON"));
@@ -154,6 +182,68 @@ pub fn redact_session_rules(session: &Session, rules: &[CompiledRule]) -> Result
         out.push('\n');
     }
     session.write_events_text(&out)?;
+
+    // Marker log: command text (cmd / cmd_start) and chapter titles.
+    summary.files_inspected.push("markers.jsonl".into());
+    let mk_text = session.read_markers_text()?;
+    let mut out = String::new();
+    for line in mk_text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && let Ok(mut v) = serde_json::from_str::<Value>(trimmed)
+        {
+            if let Some(marker) = v.get_mut("marker").and_then(Value::as_object_mut) {
+                for field in ["command", "title"] {
+                    if let Some(Value::String(t)) = marker.get_mut(field) {
+                        let (masked, counts) = mask_rules(t, rules);
+                        summary.marker_replacements += total_of(&counts);
+                        add_by_rule(&mut summary.by_rule, &counts);
+                        *t = masked;
+                    }
+                }
+            }
+            out.push_str(&serde_json::to_string(&v).expect("valid JSON"));
+            out.push('\n');
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    session.write_markers_text(&out)?;
+
+    // Metadata: user-provided free text only. `shell` and the id are not
+    // content the terminal produced, and `sessions` are listed by title.
+    summary.files_inspected.push("meta.json".into());
+    let mut meta = session.read_meta()?;
+    let mut meta_changed = false;
+    // Git names are free text too (a branch can carry a ticket or a token).
+    if let Some(mut g) = meta.git.take() {
+        for t in [&mut g.repo, &mut g.branch] {
+            let (masked, counts) = mask_rules(t, rules);
+            summary.meta_replacements += total_of(&counts);
+            add_by_rule(&mut summary.by_rule, &counts);
+            if masked != *t {
+                *t = masked;
+                meta_changed = true;
+            }
+        }
+        meta.git = Some(g);
+    }
+    for t in [&mut meta.title, &mut meta.group, &mut meta.cwd].into_iter().flatten() {
+        let (masked, counts) = mask_rules(t, rules);
+        summary.meta_replacements += total_of(&counts);
+        add_by_rule(&mut summary.by_rule, &counts);
+        if masked != *t {
+            *t = masked;
+            meta_changed = true;
+        }
+    }
+    if meta_changed {
+        session.save_meta(&meta)?;
+    }
+    // Recovery backups hold pre-redaction copies: remove them, or the
+    // "redacted" data would still be on disk (this is the point of redaction).
+    session.clear_recovery_backups()?;
 
     Ok(summary)
 }
@@ -226,6 +316,136 @@ fn add_by_rule(target: &mut Vec<RuleHit>, counts: &[(String, usize)]) {
             None => target.push(RuleHit { rule: name.clone(), masked: *n }),
         }
     }
+}
+
+/// Remove ANSI/VT escape sequences (CSI, OSC, and two-byte escapes),
+/// leaving the printable text.
+///
+/// Used for display only (never to modify a recording): Markdown export
+/// and session comparison normalize terminal text this way.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match it.peek().copied() {
+            Some('[') => {
+                it.next();
+                for c2 in it.by_ref() {
+                    if ('\x40'..='\x7e').contains(&c2) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                it.next();
+                while let Some(c2) = it.next() {
+                    if c2 == '\x07' {
+                        break;
+                    }
+                    if c2 == '\x1b' && it.peek() == Some(&'\\') {
+                        it.next();
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                it.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// How an exporter or preflight handles likely secrets in text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SecretPolicy {
+    /// Mask matches with the built-in detectors (the export default).
+    #[default]
+    Mask,
+    /// Keep the text but count matches, so the caller can warn.
+    Warn,
+    /// Export as-is (the caller takes responsibility).
+    Allow,
+}
+
+impl SecretPolicy {
+    /// Parse `mask`, `warn` or `allow`.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "mask" => Ok(Self::Mask),
+            "warn" => Ok(Self::Warn),
+            "allow" => Ok(Self::Allow),
+            other => Err(CoreError::Other(format!(
+                "unknown secret policy `{other}` (use mask, warn or allow)"
+            ))),
+        }
+    }
+
+    /// The policy's name, as used on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mask => "mask",
+            Self::Warn => "warn",
+            Self::Allow => "allow",
+        }
+    }
+}
+
+/// Accumulated redaction outcome for a policy-driven pass.
+#[derive(Debug, Clone, Default)]
+pub struct RedactionSummary {
+    /// The policy that was applied.
+    pub policy: SecretPolicy,
+    /// Per-rule match counts (rule names and counts only, never secrets).
+    pub by_rule: Vec<RuleHit>,
+}
+
+impl RedactionSummary {
+    /// An empty summary for `policy`.
+    pub fn new(policy: SecretPolicy) -> Self {
+        Self { policy, by_rule: Vec::new() }
+    }
+
+    /// Total matches across rules.
+    pub fn total(&self) -> usize {
+        self.by_rule.iter().map(|h| h.masked).sum()
+    }
+
+    /// The per-rule counts as a JSON object.
+    pub fn by_rule_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for h in &self.by_rule {
+            map.insert(h.rule.clone(), serde_json::json!(h.masked));
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
+/// Apply a secret policy to one text field using the built-in detectors,
+/// accumulating per-rule counts into `summary`. Returns the text to emit:
+/// masked for [`SecretPolicy::Mask`], unchanged otherwise.
+pub fn apply_secret_policy(
+    text: &str,
+    policy: SecretPolicy,
+    summary: &mut RedactionSummary,
+) -> String {
+    if policy == SecretPolicy::Allow {
+        return text.to_string();
+    }
+    let (masked, counts) = mask_rules(text, cached_secret_rules());
+    add_by_rule(&mut summary.by_rule, &counts);
+    if policy == SecretPolicy::Mask { masked } else { text.to_string() }
+}
+
+/// The built-in detectors, compiled once per process.
+fn cached_secret_rules() -> &'static [CompiledRule] {
+    static RULES: std::sync::OnceLock<Vec<CompiledRule>> = std::sync::OnceLock::new();
+    RULES.get_or_init(secret_rules)
 }
 
 /// Built-in high-precision secret detectors.
@@ -588,5 +808,109 @@ mod tests {
         // Rule a replaces alpha→A, then rule b replaces A→B.
         assert_eq!(out, "B");
         assert_eq!(counts, vec![("a".to_string(), 1), ("b".to_string(), 1)]);
+    }
+
+    /// Build a session with a secret in every persisted text field.
+    fn session_with_secrets(encrypted: bool) -> Session {
+        use crate::event::{ChapterSource, Event, Meta, Mode};
+        use crate::markers::{Marker, MarkerRecord};
+        let meta = Meta {
+            id: crate::session::new_session_id(),
+            lifecycle: None,
+            started_unix_ms: crate::session::now_unix_ms(),
+            shell: Some("bash".into()),
+            cwd: Some("cd /home/TOKEN1234567".into()),
+            mode: Mode::Wrapper,
+            video: true,
+            pane_target: None,
+            duration_ms: None,
+            title: Some("run TOKEN1234567".into()),
+            group: Some("grp TOKEN1234567".into()),
+            event_schema: None,
+            git: None,
+        };
+        let s = if encrypted {
+            Session::create_encrypted(&meta).unwrap()
+        } else {
+            Session::create(&meta).unwrap()
+        };
+        s.append_marker_record(&MarkerRecord {
+            ts_unix_ms: 1,
+            marker: Marker::Chapter { title: "chapter TOKEN1234567".into() },
+        })
+        .unwrap();
+        s.append_marker_record(&MarkerRecord {
+            ts_unix_ms: 2,
+            marker: Marker::Cmd { seq: 1, exit_code: 0, command: "echo TOKEN1234567".into() },
+        })
+        .unwrap();
+        s.append_event(&Event::Chapter {
+            at_ms: 1,
+            title: "event TOKEN1234567".into(),
+            source: ChapterSource::Manual,
+        })
+        .unwrap();
+        s.append_event(&Event::Command {
+            at_ms: 2,
+            seq: 1,
+            exit_code: 0,
+            command: "curl TOKEN1234567".into(),
+        })
+        .unwrap();
+        s.append_event(&Event::Bookmark { at_ms: 3, title: "bookmark TOKEN1234567".into() })
+            .unwrap();
+        s.write_cast_text("[0.0, \"o\", \"out TOKEN1234567\"]\n").unwrap();
+        s
+    }
+
+    #[test]
+    fn covers_markers_and_metadata() {
+        let s = session_with_secrets(false);
+        let rules = vec![CompiledRule {
+            name: "tok".into(),
+            re: Regex::new("TOKEN1234567").unwrap(),
+            replacement: "***".into(),
+        }];
+        let summary = redact_session_rules(&s, &rules).unwrap();
+        assert_eq!(summary.marker_replacements, 2, "chapter title + cmd text");
+        assert_eq!(summary.meta_replacements, 3, "title, group, cwd");
+        assert_eq!(summary.event_replacements, 3, "chapter title + command + bookmark annotation");
+        assert_eq!(summary.cast_replacements, 1);
+        assert_eq!(
+            summary.files_inspected,
+            vec!["raw.cast", "events.jsonl", "markers.jsonl", "meta.json"]
+        );
+        for text in
+            [s.read_markers_text().unwrap(), std::fs::read_to_string(s.meta_path()).unwrap()]
+        {
+            assert!(!text.contains("TOKEN1234567"), "secret left in {text}");
+        }
+        assert!(!s.read_events_text().unwrap().contains("TOKEN1234567"));
+        assert!(!s.read_cast_text().unwrap().contains("TOKEN1234567"));
+        // Idempotent: a second pass finds nothing.
+        let again = redact_session_rules(&s, &rules).unwrap();
+        assert_eq!(again.total(), 0);
+        s.remove().unwrap();
+    }
+
+    #[test]
+    fn covers_markers_and_metadata_when_encrypted() {
+        let s = session_with_secrets(true);
+        let rules = vec![CompiledRule {
+            name: "tok".into(),
+            re: Regex::new("TOKEN1234567").unwrap(),
+            replacement: "***".into(),
+        }];
+        let summary = redact_session_rules(&s, &rules).unwrap();
+        assert_eq!(summary.marker_replacements, 2);
+        assert_eq!(summary.meta_replacements, 3);
+        // Content files stay encrypted (no plaintext leaks on disk).
+        for p in [s.markers_path(), s.events_path(), s.cast_path()] {
+            let bytes = std::fs::read(&p).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("TOKEN1234567"));
+        }
+        assert!(s.is_encrypted());
+        assert!(!s.read_markers_text().unwrap().contains("TOKEN1234567"));
+        s.remove().unwrap();
     }
 }

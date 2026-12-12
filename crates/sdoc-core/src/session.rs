@@ -19,6 +19,160 @@ pub fn sessions_dir() -> PathBuf {
     data_root().join("sessions")
 }
 
+/// Create the data root if needed, owner-only, and refuse unsafe layouts.
+///
+/// The store holds terminal output that may contain secrets, so a data
+/// root that is a symlink (it could be repointed elsewhere between
+/// runs), not a directory, or writable by other users is an error
+/// rather than something to silently use.
+pub fn ensure_data_root() -> Result<()> {
+    let root = data_root();
+    match fs::symlink_metadata(&root) {
+        Ok(meta) => audit_data_root_meta(&root, &meta)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    create_dir_private(&root)?;
+    audit_data_root(&root)?;
+    #[cfg(unix)]
+    {
+        // An existing root may predate the private-storage policy (or have
+        // been widened); it is screendoc's own directory, so tighten it.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Create `dir` and any missing ancestors, each owner-only (0700) at
+/// creation time on Unix, so no directory is ever group/other-accessible.
+fn create_dir_private(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    Ok(())
+}
+
+/// Problems found in the on-disk store (used by `doctor` and
+/// [`ensure_data_root`]).
+#[derive(Debug, Clone)]
+pub struct StorageFinding {
+    /// Path the finding concerns.
+    pub path: PathBuf,
+    /// What is wrong.
+    pub problem: String,
+    /// How to fix it.
+    pub fix: String,
+}
+
+impl std::fmt::Display for StorageFinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {} ({})", self.path.display(), self.problem, self.fix)
+    }
+}
+
+/// Inspect the data root, key file and session directories for unsafe
+/// permissions or layouts. Returns an empty list when everything is
+/// sound; never mutates anything.
+pub fn audit_storage() -> Vec<StorageFinding> {
+    let mut out = Vec::new();
+    let root = data_root();
+    match fs::symlink_metadata(&root) {
+        Err(_) => return out,
+        Ok(meta) if meta.file_type().is_symlink() => out.push(StorageFinding {
+            path: root.clone(),
+            problem: "data root is a symlink".into(),
+            fix: "replace it with a real directory".into(),
+        }),
+        Ok(meta) if !meta.is_dir() => out.push(StorageFinding {
+            path: root.clone(),
+            problem: "data root is not a directory".into(),
+            fix: "remove or rename it".into(),
+        }),
+        Ok(_) => {}
+    }
+    audit_permissions(&root, 0o700, &mut out);
+    let key = crate::encryption::SessionKey::key_path();
+    match fs::symlink_metadata(&key) {
+        Ok(meta) if meta.file_type().is_symlink() => out.push(StorageFinding {
+            path: key.clone(),
+            problem: "key file is a symlink".into(),
+            fix: "remove it and let screendoc recreate the key".into(),
+        }),
+        Ok(meta) if !meta.is_file() => out.push(StorageFinding {
+            path: key.clone(),
+            problem: "key file is not a regular file".into(),
+            fix: "remove it and let screendoc recreate the key".into(),
+        }),
+        Ok(_) => audit_permissions(&key, 0o600, &mut out),
+        Err(_) => {}
+    }
+    let sessions = sessions_dir();
+    if let Ok(entries) = fs::read_dir(&sessions) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => out.push(StorageFinding {
+                    path: path.clone(),
+                    problem: "session is a symlink".into(),
+                    fix: "sessions must be real directories".into(),
+                }),
+                Ok(meta) if meta.is_dir() => audit_permissions(&path, 0o700, &mut out),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Record a finding when `path` is accessible by group/other on Unix.
+fn audit_permissions(path: &Path, expected: u32, out: &mut Vec<StorageFinding>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                out.push(StorageFinding {
+                    path: path.to_path_buf(),
+                    problem: format!("permissions {mode:o}, expected {expected:o}"),
+                    fix: format!("chmod {expected:o} {}", path.display()),
+                });
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, expected, out);
+}
+
+/// [`ensure_data_root`] plus a hard failure on unsafe findings; used
+/// when writing sessions, where silently proceeding would risk data.
+fn audit_data_root(root: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(root) {
+        audit_data_root_meta(root, &meta)?;
+    }
+    Ok(())
+}
+
+/// Reject a data root that is a symlink or not a directory.
+fn audit_data_root_meta(root: &Path, meta: &fs::Metadata) -> Result<()> {
+    if meta.file_type().is_symlink() {
+        return Err(CoreError::Other(format!(
+            "data root {} is a symlink; refusing to write sessions through it",
+            root.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(CoreError::Other(format!("data root {} is not a directory", root.display())));
+    }
+    Ok(())
+}
+
 /// Current wall-clock time in Unix milliseconds.
 pub fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -48,8 +202,10 @@ pub struct Session {
 impl Session {
     /// Create a new session directory with empty logs and metadata.
     ///
-    /// On Unix the directory is created `0700` and the log files `0600`:
-    /// sessions capture terminal output, which may contain secrets.
+    /// On Unix the data root and session directory are created `0700` and
+    /// every content file `0600`: sessions capture terminal output, which
+    /// may contain secrets. The data root is validated first, so a
+    /// symlinked or world-writable store is reported instead of used.
     pub fn create(meta: &Meta) -> Result<Self> {
         Self::create_inner(meta, false)
     }
@@ -61,14 +217,22 @@ impl Session {
     }
 
     fn create_inner(meta: &Meta, encrypted: bool) -> Result<Self> {
+        ensure_data_root()?;
         let dir = sessions_dir().join(&meta.id);
         restrict_dir(&dir)?;
-        Self::save_meta_in(&dir, meta)?;
+        let mut meta = meta.clone();
+        if meta.lifecycle.is_none() {
+            meta.lifecycle = Some(crate::event::Lifecycle::Recording);
+        }
+        if meta.event_schema.is_none() {
+            meta.event_schema = Some(crate::event::EVENT_SCHEMA_VERSION);
+        }
+        Self::save_meta_in(&dir, &meta)?;
         create_private_file(dir.join("events.jsonl"))?;
         create_private_file(dir.join("markers.jsonl"))?;
         create_private_file(dir.join("raw.cast"))?;
         if encrypted {
-            fs::File::create(dir.join(crate::encryption::ENCRYPTED_SIDECAR))?;
+            create_private_file(dir.join(crate::encryption::ENCRYPTED_SIDECAR))?;
             // The key file is created on demand; the sidecar marks the
             // session so listing works without key material.
             crate::encryption::SessionKey::load_or_create()?;
@@ -87,9 +251,16 @@ impl Session {
     pub fn open(id: &str) -> Result<Self> {
         Self::validate_id(id)?;
         let dir = sessions_dir().join(id);
+        // symlink_metadata: a symlinked session entry must not redirect
+        // reads, cleanup or rewrites into an unrelated directory.
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            _ => return Err(CoreError::SessionNotFound(id.to_string())),
+        }
         if !dir.join("meta.json").is_file() {
             return Err(CoreError::SessionNotFound(id.to_string()));
         }
+        cleanup_stale_temp(&dir);
         let encrypted = Self::is_encrypted_in(&dir);
         Ok(Self { id: id.to_string(), dir, encrypted })
     }
@@ -111,7 +282,9 @@ impl Session {
         if !self.encrypted {
             return Err(CoreError::Other("session is not encrypted".to_string()));
         }
-        crate::encryption::SessionKey::load_or_create()
+        // Never create a key here: a read with a missing key must fail
+        // loudly instead of minting a new one over a lost original.
+        crate::encryption::SessionKey::load_existing()
     }
 
     /// A session id must be a single, non-traversal path component.
@@ -209,9 +382,34 @@ impl Session {
         Self::save_meta_in(&self.dir, meta)
     }
 
+    /// Persist a lifecycle state (atomic metadata write).
+    pub fn mark(&self, state: crate::event::Lifecycle) -> Result<()> {
+        let mut meta = self.read_meta()?;
+        meta.lifecycle = Some(state);
+        self.save_meta(&meta)
+    }
+
+    /// Persist finalized metadata (duration, end event) while keeping the
+    /// `finalizing` state: only [`FinalizeGuard::commit`] moves it to
+    /// `finalized`, so a kill in between stays visible to recovery.
+    pub fn save_finalizing_meta(&self, meta: &Meta) -> Result<()> {
+        let mut m = meta.clone();
+        m.lifecycle = Some(crate::event::Lifecycle::Finalizing);
+        self.save_meta(&m)
+    }
+
+    /// Start finalization: persists `finalizing` and returns a guard
+    /// that persists `finalized` on [`FinalizeGuard::commit`], or
+    /// `recovery_required` if dropped without committing (an error or
+    /// panic mid-finalization must never look like a clean finish).
+    pub fn begin_finalize(&self) -> Result<FinalizeGuard<'_>> {
+        self.mark(crate::event::Lifecycle::Finalizing)?;
+        Ok(FinalizeGuard { session: self, committed: false })
+    }
+
     fn save_meta_in(dir: &Path, meta: &Meta) -> Result<()> {
         let text = serde_json::to_string_pretty(meta)?;
-        fs::write(dir.join("meta.json"), text)?;
+        write_private_file(&dir.join("meta.json"), text.as_bytes())?;
         Ok(())
     }
 
@@ -221,10 +419,7 @@ impl Session {
         use std::io::Write as _;
         let line = serde_json::to_string(ev)?;
         if self.encrypted {
-            let key = self.key()?;
-            let mut f =
-                fs::OpenOptions::new().create(true).append(true).open(self.events_path())?;
-            key.append_record(&mut f, format!("{line}\n").as_bytes())?;
+            self.append_encrypted(&self.events_path(), crate::encryption::FileKind::Events, &line)?;
         } else {
             let mut f =
                 fs::OpenOptions::new().create(true).append(true).open(self.events_path())?;
@@ -239,14 +434,393 @@ impl Session {
         use std::io::Write as _;
         let line = serde_json::to_string(rec)?;
         if self.encrypted {
-            let key = self.key()?;
-            let mut f =
-                fs::OpenOptions::new().create(true).append(true).open(self.markers_path())?;
-            key.append_record(&mut f, format!("{line}\n").as_bytes())?;
+            self.append_encrypted(
+                &self.markers_path(),
+                crate::encryption::FileKind::Markers,
+                &line,
+            )?;
         } else {
             let mut f =
                 fs::OpenOptions::new().create(true).append(true).open(self.markers_path())?;
             writeln!(f, "{line}")?;
+        }
+        Ok(())
+    }
+
+    /// Append one line as a record to an encrypted log, creating a fresh
+    /// sealed log when the file is empty or missing.
+    ///
+    /// If the log was already sealed at finalization, it is rewritten with
+    /// the old plaintext plus the new line (rare: a late shell hook); the
+    /// rewrite keeps the file complete and authenticated.
+    fn append_encrypted(
+        &self,
+        path: &Path,
+        kind: crate::encryption::FileKind,
+        line: &str,
+    ) -> Result<()> {
+        with_session_lock(self.dir(), || self.append_encrypted_locked(path, kind, line))
+    }
+
+    /// [`Self::append_encrypted`] with the session lock already held.
+    fn append_encrypted_locked(
+        &self,
+        path: &Path,
+        kind: crate::encryption::FileKind,
+        line: &str,
+    ) -> Result<()> {
+        let key = self.key()?;
+        let mut log = if path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            let bytes = fs::read(path)?;
+            if bytes.starts_with(crate::encryption::MAGIC) {
+                // Legacy v1: migrate on write (v2 is the only format we
+                // write now).
+                let mut text = key.decrypt_stream(path)?;
+                text.extend_from_slice(format!("{line}\n").as_bytes());
+                return self.rewrite_text(path, kind, &String::from_utf8_lossy(&text));
+            }
+            let existing = key.read_log(path)?;
+            if existing.complete {
+                let mut text = existing.plaintext;
+                text.extend_from_slice(format!("{line}\n").as_bytes());
+                return self.rewrite_text(path, kind, &String::from_utf8_lossy(&text));
+            }
+            crate::encryption::RecordLog::open_append(path, key)?
+        } else {
+            crate::encryption::RecordLog::create(path, key, kind)?
+        };
+        log.append(format!("{line}\n").as_bytes())
+    }
+
+    /// Seal the encrypted content logs with a completion record. Called at
+    /// finalization; a no-op for plaintext sessions and already-sealed logs.
+    pub fn seal(&self) -> Result<()> {
+        if !self.encrypted {
+            return Ok(());
+        }
+        with_session_lock(self.dir(), || self.seal_locked())
+    }
+
+    fn seal_locked(&self) -> Result<()> {
+        let key = self.key()?;
+        for (path, _kind) in [
+            (self.events_path(), crate::encryption::FileKind::Events),
+            (self.markers_path(), crate::encryption::FileKind::Markers),
+        ] {
+            if path.metadata().map(|m| m.len() == 0).unwrap_or(true) {
+                continue;
+            }
+            if fs::read(&path)?.starts_with(crate::encryption::MAGIC) {
+                // Legacy v1: migrate to a complete v2 log.
+                let plain = key.decrypt_stream(&path)?;
+                self.rewrite_text(
+                    &path,
+                    if path == self.events_path() {
+                        crate::encryption::FileKind::Events
+                    } else {
+                        crate::encryption::FileKind::Markers
+                    },
+                    &String::from_utf8_lossy(&plain),
+                )?;
+                continue;
+            }
+            if key.read_log(&path)?.complete {
+                continue;
+            }
+            crate::encryption::RecordLog::open_append(&path, key.clone())?.finish()?;
+        }
+        Ok(())
+    }
+
+    /// Inspect and repair this session (used by `screendoc recover`).
+    ///
+    /// Each content file is validated independently: encrypted logs are
+    /// authenticated record by record (the verified prefix is kept when
+    /// the tail is unreadable), plaintext logs keep only well-formed
+    /// lines. The original files are backed up inside the session
+    /// directory before any rewrite, and the lifecycle state is corrected.
+    /// Nothing is ever fabricated, and with `dry_run` nothing is written.
+    pub fn recover(&self, dry_run: bool, force: bool) -> Result<RecoveryReport> {
+        use crate::event::Lifecycle;
+        let mut report = RecoveryReport {
+            id: self.id.clone(),
+            dry_run,
+            lifecycle_before: crate::event::Lifecycle::Interrupted,
+            lifecycle_after: crate::event::Lifecycle::Interrupted,
+            files: Vec::new(),
+            backups: Vec::new(),
+        };
+        let meta = match self.read_meta() {
+            Ok(m) => m,
+            Err(e) => {
+                // Without metadata nothing can be safely repaired: the id,
+                // timestamps and state are all guesses.
+                report.files.push(FileRecovery {
+                    file: "meta.json".into(),
+                    action: RecoveryAction::Corrupt,
+                    detail: format!("unreadable metadata ({e}); not repairing"),
+                });
+                return Ok(report);
+            }
+        };
+        let before = meta.state();
+        report.lifecycle_before = before;
+        // A session may still be live (the recorder holds it open): never
+        // rewrite its files behind its back unless the user insists.
+        if !force
+            && !dry_run
+            && (matches!(before, Lifecycle::Recording | Lifecycle::Finalizing)
+                || Self::active_id().as_deref() == Some(self.id.as_str()))
+        {
+            report.files.push(FileRecovery {
+                file: "meta.json".into(),
+                action: RecoveryAction::Untouched,
+                detail: format!(
+                    "session is in state `{before}` and may still be recording; stop it first, or pass --force"
+                ),
+            });
+            report.lifecycle_after = before;
+            return Ok(report);
+        }
+        let (cast, events, markers) = if dry_run {
+            (
+                self.recover_log_file(&self.cast_path(), "raw.cast", true, &mut report)?,
+                self.recover_log_file(&self.events_path(), "events.jsonl", true, &mut report)?,
+                self.recover_log_file(&self.markers_path(), "markers.jsonl", true, &mut report)?,
+            )
+        } else {
+            // Serialize with appenders: a bookmark that reported success must
+            // not be overwritten by the repaired prefix.
+            with_session_lock(self.dir(), || {
+                Ok((
+                    self.recover_log_file(&self.cast_path(), "raw.cast", false, &mut report)?,
+                    self.recover_log_file(&self.events_path(), "events.jsonl", false, &mut report)?,
+                    self.recover_log_file(
+                        &self.markers_path(),
+                        "markers.jsonl",
+                        false,
+                        &mut report,
+                    )?,
+                ))
+            })?
+        };
+        let lost_data = cast || events || markers;
+
+        let after = if lost_data {
+            Lifecycle::Interrupted
+        } else if meta.duration_ms.is_some() {
+            Lifecycle::Finalized
+        } else {
+            Lifecycle::Interrupted
+        };
+        report.lifecycle_after = after;
+        if after != before && !dry_run {
+            self.mark(after)?;
+            // A recovered session must not stay "active" (status would
+            // still report it, and the next recovery would refuse it).
+            Self::clear_active(&self.id)?;
+        } else if after != before {
+            report.files.push(FileRecovery {
+                file: "meta.json".into(),
+                action: RecoveryAction::WouldChange,
+                detail: format!("lifecycle {before} -> {after}"),
+            });
+        }
+        Ok(report)
+    }
+
+    /// Validate (and optionally repair) one content file; returns true when
+    /// unreadable data was discarded.
+    fn recover_log_file(
+        &self,
+        path: &Path,
+        name: &str,
+        dry_run: bool,
+        report: &mut RecoveryReport,
+    ) -> Result<bool> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                report.files.push(FileRecovery {
+                    file: name.into(),
+                    action: RecoveryAction::Missing,
+                    detail: "file not present (created with the session: data was lost)".into(),
+                });
+                return Ok(true);
+            }
+            Err(e) => {
+                report.files.push(FileRecovery {
+                    file: name.into(),
+                    action: RecoveryAction::Corrupt,
+                    detail: format!("cannot be read ({e}); left untouched"),
+                });
+                return Ok(true);
+            }
+        };
+        if bytes.is_empty() {
+            if self
+                .read_meta()
+                .map(|m| m.state() == crate::event::Lifecycle::Finalized)
+                .unwrap_or(false)
+            {
+                // Created with the session and sealed at finalization: an
+                // empty file means the content was truncated away.
+                report.files.push(FileRecovery {
+                    file: name.into(),
+                    action: RecoveryAction::Untouched,
+                    detail: "empty although the session was finalized (truncated?)".into(),
+                });
+                return Ok(true);
+            }
+            report.files.push(FileRecovery {
+                file: name.into(),
+                action: RecoveryAction::Untouched,
+                detail: "empty".into(),
+            });
+            return Ok(false);
+        }
+
+        let looks_encrypted = bytes.starts_with(crate::encryption::MAGIC_V2)
+            || bytes.starts_with(crate::encryption::MAGIC);
+        let mut complete = true;
+        let (plain, stopped): (Vec<u8>, Option<String>) = if looks_encrypted {
+            if !self.encrypted {
+                // Refuse rather than treat ciphertext as text (which would
+                // truncate it at the first binary line).
+                report.files.push(FileRecovery {
+                    file: name.into(),
+                    action: RecoveryAction::Corrupt,
+                    detail: "encrypted content but the session lacks the `encrypted` marker; left untouched".into(),
+                });
+                return Ok(true);
+            }
+            let log = self.key()?.recover_log(path)?;
+            complete = log.complete || !bytes.starts_with(crate::encryption::MAGIC_V2);
+            (log.plaintext, log.stopped)
+        } else {
+            // Plaintext: keep lines the file's own type accepts, cutting
+            // only a bad tail.
+            let text = String::from_utf8_lossy(&bytes);
+            let mut kept = String::new();
+            let mut bad: Option<String> = None;
+            for (n, line) in text.lines().enumerate() {
+                if line.trim().is_empty() {
+                    kept.push_str(line);
+                    kept.push('\n');
+                    continue;
+                }
+                let problem = match name {
+                    "raw.cast" => cast_line_problem(line),
+                    "events.jsonl" => {
+                        serde_json::from_str::<Event>(line).err().map(|e| e.to_string())
+                    }
+                    "markers.jsonl" => serde_json::from_str::<crate::markers::MarkerRecord>(line)
+                        .err()
+                        .map(|e| e.to_string()),
+                    _ => {
+                        serde_json::from_str::<serde_json::Value>(line).err().map(|e| e.to_string())
+                    }
+                };
+                if let Some(p) = problem {
+                    bad = Some(format!("line {} is invalid: {p}", n + 1));
+                    break;
+                }
+                kept.push_str(line);
+                kept.push('\n');
+            }
+            (kept.into_bytes(), bad)
+        };
+
+        let Some(reason) = stopped else {
+            if !complete
+                && self
+                    .read_meta()
+                    .map(|m| m.state() == crate::event::Lifecycle::Finalized)
+                    .unwrap_or(false)
+            {
+                // A finalized session's log must end with its completion
+                // record: it is readable only up to a prefix, so data is
+                // missing (or was removed).
+                report.files.push(FileRecovery {
+                    file: name.into(),
+                    action: RecoveryAction::Untouched,
+                    detail: "incomplete: no completion record although the session was finalized"
+                        .into(),
+                });
+                return Ok(true);
+            }
+            report.files.push(FileRecovery {
+                file: name.into(),
+                action: RecoveryAction::Untouched,
+                detail: "valid".into(),
+            });
+            return Ok(false);
+        };
+        if plain.is_empty() {
+            report.files.push(FileRecovery {
+                file: name.into(),
+                action: RecoveryAction::Corrupt,
+                detail: format!("{reason}; nothing verified, left untouched"),
+            });
+            return Ok(true);
+        }
+        if !dry_run {
+            let backup = self.backup_file(path, name)?;
+            report.backups.push(backup);
+            self.rewrite_bytes(path, &plain)?;
+        }
+        report.files.push(FileRecovery {
+            file: name.into(),
+            action: if dry_run { RecoveryAction::WouldTruncate } else { RecoveryAction::Truncated },
+            detail: format!("{reason}; kept {} verified byte(s)", plain.len()),
+        });
+        Ok(true)
+    }
+
+    /// Remove recovery backup directories (`.recovery-backup-*`) from the
+    /// session, returning how many were removed.
+    ///
+    /// Redaction calls this: the backups are pre-redaction copies, so
+    /// keeping them would defeat the redaction.
+    pub fn clear_recovery_backups(&self) -> Result<usize> {
+        let mut n = 0;
+        for entry in fs::read_dir(&self.dir)?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".recovery-backup-") && entry.path().is_dir() {
+                fs::remove_dir_all(entry.path())?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Copy one file into a per-run backup directory inside the session.
+    fn backup_file(&self, path: &Path, name: &str) -> Result<PathBuf> {
+        let dir = self.dir.join(format!(".recovery-backup-{}", now_unix_ms()));
+        fs::create_dir_all(&dir)?;
+        let dest = dir.join(name);
+        fs::copy(path, &dest)?;
+        Ok(dest)
+    }
+
+    /// Replace a content file with raw plaintext bytes, encrypted again when
+    /// the session is (a fresh complete v2 log).
+    fn rewrite_bytes(&self, path: &Path, plain: &[u8]) -> Result<()> {
+        write_private_file(path, b"")?;
+        if self.encrypted {
+            let key = self.key()?;
+            let kind = if path == self.cast_path() {
+                crate::encryption::FileKind::Cast
+            } else if path == self.events_path() {
+                crate::encryption::FileKind::Events
+            } else {
+                crate::encryption::FileKind::Markers
+            };
+            let mut log = crate::encryption::RecordLog::create(path, key, kind)?;
+            log.append(plain)?;
+            log.finish()?;
+        } else {
+            write_private_file(path, plain)?;
         }
         Ok(())
     }
@@ -256,19 +830,52 @@ impl Session {
     pub fn cast_writer(&self, size: &crate::event::Size) -> Result<crate::CastWriter> {
         if self.encrypted {
             let key = self.key()?;
-            let w = crate::encryption::EncWriter::new(&self.cast_path(), &key)?;
+            let w = crate::encryption::EncWriter::new(
+                &self.cast_path(),
+                &key,
+                crate::encryption::FileKind::Cast,
+            )?;
             Ok(crate::CastWriter::new_w(Box::new(w), *size)?)
         } else {
             Ok(crate::CastWriter::new(&self.cast_path(), *size)?)
         }
     }
 
+    /// Decrypt one content file for reading.
+    ///
+    /// A finalized session's v2 logs must be complete (they ended with the
+    /// completion record): an authenticated but unsealed prefix means data
+    /// was removed or lost, so it is an error pointing at `recover` rather
+    /// than silently shortened content. Legacy v1 files have no completion
+    /// proof and are read as before.
+    fn decrypt_content(&self, path: &Path) -> Result<Vec<u8>> {
+        let key = self.key()?;
+        let bytes = fs::read(path)?;
+        if !bytes.starts_with(crate::encryption::MAGIC_V2) {
+            return key.decrypt_stream(path);
+        }
+        let log = key.read_log(path)?;
+        if !log.complete
+            && self
+                .read_meta()
+                .map(|m| m.state() == crate::event::Lifecycle::Finalized)
+                .unwrap_or(false)
+            && Self::active_id().as_deref() != Some(self.id.as_str())
+        {
+            return Err(CoreError::Decryption(format!(
+                "{} is incomplete (finalized session without its completion record); run `screendoc recover {}`",
+                path.display(),
+                self.id
+            )));
+        }
+        Ok(log.plaintext)
+    }
+
     /// The plaintext cast text (decrypts transparently for encrypted
     /// sessions).
     pub fn read_cast_text(&self) -> Result<String> {
         if self.encrypted {
-            let key = self.key()?;
-            let bytes = key.decrypt_stream(&self.cast_path())?;
+            let bytes = self.decrypt_content(&self.cast_path())?;
             Ok(String::from_utf8_lossy(&bytes).into_owned())
         } else {
             fs::read_to_string(self.cast_path())
@@ -279,8 +886,7 @@ impl Session {
     /// The plaintext event-log text (decrypts transparently).
     pub fn read_events_text(&self) -> Result<String> {
         if self.encrypted {
-            let key = self.key()?;
-            let bytes = key.decrypt_stream(&self.events_path())?;
+            let bytes = self.decrypt_content(&self.events_path())?;
             Ok(String::from_utf8_lossy(&bytes).into_owned())
         } else {
             fs::read_to_string(self.events_path())
@@ -290,28 +896,20 @@ impl Session {
 
     /// Replace the cast file with `text` (encrypted at rest when the
     /// session is). Used by `redact`.
+    ///
+    /// The file is removed and recreated owner-only first, so a rewrite
+    /// can never follow a planted symlink or keep loose permissions.
     pub fn write_cast_text(&self, text: &str) -> Result<()> {
-        if self.encrypted {
-            let key = self.key()?;
-            let mut f = fs::File::create(self.cast_path())?;
-            key.append_record(&mut f, text.as_bytes())?;
-        } else {
-            fs::write(self.cast_path(), text)?;
-        }
-        Ok(())
+        self.rewrite_text(&self.cast_path(), crate::encryption::FileKind::Cast, text)
     }
 
     /// Replace the event log with `text` (encrypted at rest when the
     /// session is). Used by `redact`.
+    ///
+    /// The file is removed and recreated owner-only first, so a rewrite
+    /// can never follow a planted symlink or keep loose permissions.
     pub fn write_events_text(&self, text: &str) -> Result<()> {
-        if self.encrypted {
-            let key = self.key()?;
-            let mut f = fs::File::create(self.events_path())?;
-            key.append_record(&mut f, text.as_bytes())?;
-        } else {
-            fs::write(self.events_path(), text)?;
-        }
-        Ok(())
+        self.rewrite_text(&self.events_path(), crate::encryption::FileKind::Events, text)
     }
 
     /// Read all events, in log order (decrypted transparently for
@@ -333,8 +931,7 @@ impl Session {
     /// encrypted sessions).
     pub fn read_marker_records(&self) -> Result<Vec<MarkerRecord>> {
         if self.encrypted {
-            let key = self.key()?;
-            let bytes = key.decrypt_stream(&self.markers_path())?;
+            let bytes = self.decrypt_content(&self.markers_path())?;
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let mut records = Vec::new();
             for line in text.lines() {
@@ -357,6 +954,64 @@ impl Session {
             records.push(serde_json::from_str(line)?);
         }
         Ok(records)
+    }
+
+    /// The plaintext marker-log text (decrypts transparently for
+    /// encrypted sessions).
+    pub fn read_markers_text(&self) -> Result<String> {
+        if self.encrypted {
+            let bytes = self.decrypt_content(&self.markers_path())?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            fs::read_to_string(self.markers_path())
+                .map_err(|e| CoreError::Other(format!("failed to read markers: {e}")))
+        }
+    }
+
+    /// Replace the marker log with `text` (encrypted at rest when the
+    /// session is). Used by `redact`.
+    ///
+    /// The file is removed and recreated owner-only first, so a rewrite
+    /// can never follow a planted symlink or keep loose permissions.
+    pub fn write_markers_text(&self, text: &str) -> Result<()> {
+        self.rewrite_text(&self.markers_path(), crate::encryption::FileKind::Markers, text)
+    }
+
+    /// Replace one content file with `text`, as a fresh v2 log when the
+    /// session is encrypted (a single data record plus the completion
+    /// record).
+    fn rewrite_text(
+        &self,
+        path: &Path,
+        kind: crate::encryption::FileKind,
+        text: &str,
+    ) -> Result<()> {
+        if !self.encrypted {
+            // Atomic replace: the old file stays intact until the complete
+            // new content is published.
+            return write_private_file(path, text.as_bytes());
+        }
+        // Encrypted: build the complete log next to the target, then rename
+        // it over it, so a crash never leaves an empty or half-written file.
+        let key = self.key()?;
+        let tmp = path.with_file_name(format!(
+            ".{}.rewrite-{}-{}",
+            path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let result = (|| -> Result<()> {
+            let mut log = crate::encryption::RecordLog::create(&tmp, key, kind)?;
+            log.append(text.as_bytes())?;
+            log.finish()?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
     /// Delete the session and all its files.
@@ -392,8 +1047,8 @@ impl Session {
 
     /// Mark this session as the active one.
     pub fn set_active(&self) -> Result<()> {
-        fs::create_dir_all(data_root())?;
-        fs::write(Self::active_path(), &self.id)?;
+        ensure_data_root()?;
+        write_private_file(&Self::active_path(), self.id.as_bytes())?;
         Ok(())
     }
 
@@ -419,12 +1074,114 @@ impl Session {
     }
 }
 
+/// What `Session::recover` did to one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryAction {
+    /// The file is intact; nothing was done.
+    Untouched,
+    /// A bad tail was discarded (or would be, in a dry run).
+    Truncated,
+    /// Dry run: the file would be truncated.
+    WouldTruncate,
+    /// Dry run: the lifecycle state would change.
+    WouldChange,
+    /// The file could not be safely interpreted; left as-is.
+    Corrupt,
+    /// The file does not exist.
+    Missing,
+}
+
+impl std::fmt::Display for RecoveryAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::Untouched => "ok",
+            Self::Truncated => "recovered",
+            Self::WouldTruncate => "would recover",
+            Self::WouldChange => "would update",
+            Self::Corrupt => "corrupt",
+            Self::Missing => "missing",
+        };
+        f.write_str(name)
+    }
+}
+
+/// One file's outcome during recovery.
+#[derive(Debug, Clone)]
+pub struct FileRecovery {
+    /// File name relative to the session directory.
+    pub file: String,
+    /// What happened (or would happen).
+    pub action: RecoveryAction,
+    /// Human-readable explanation.
+    pub detail: String,
+}
+
+/// Outcome of [`Session::recover`].
+#[derive(Debug, Clone)]
+pub struct RecoveryReport {
+    /// Session id.
+    pub id: String,
+    /// Whether this was a dry run (no writes).
+    pub dry_run: bool,
+    /// Lifecycle state found on entry.
+    pub lifecycle_before: crate::event::Lifecycle,
+    /// Lifecycle state after repair.
+    pub lifecycle_after: crate::event::Lifecycle,
+    /// Per-file outcomes.
+    pub files: Vec<FileRecovery>,
+    /// Backup files created (empty on a dry run).
+    pub backups: Vec<PathBuf>,
+}
+
+impl RecoveryReport {
+    /// Whether anything was (or would be) changed.
+    pub fn changed(&self) -> bool {
+        self.lifecycle_before != self.lifecycle_after
+            || self.files.iter().any(|f| {
+                matches!(
+                    f.action,
+                    RecoveryAction::Truncated
+                        | RecoveryAction::WouldTruncate
+                        | RecoveryAction::WouldChange
+                )
+            })
+    }
+}
+
+/// Guard around finalization: see [`Session::begin_finalize`].
+pub struct FinalizeGuard<'a> {
+    session: &'a Session,
+    committed: bool,
+}
+
+impl FinalizeGuard<'_> {
+    /// Mark the session finalized (call after every final write).
+    pub fn commit(mut self) -> Result<()> {
+        self.session.mark(crate::event::Lifecycle::Finalized)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for FinalizeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.session.mark(crate::event::Lifecycle::RecoveryRequired);
+        }
+    }
+}
+
 /// Create `path` with owner-only permissions (0700 on Unix; default
 /// elsewhere). Used for the session directory.
 #[cfg(unix)]
 fn restrict_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(dir.join("frames"))?;
+    // The session id is a single validated component, but a pre-existing
+    // symlink at that path would still redirect the writes: refuse it.
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(CoreError::Other(format!("session directory {} is a symlink", dir.display())));
+    }
+    create_dir_private(&dir.join("frames"))?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     fs::set_permissions(dir.join("frames"), fs::Permissions::from_mode(0o700))?;
     Ok(())
@@ -454,6 +1211,175 @@ fn create_private_file(path: PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Why a cast line is invalid, if it is.
+///
+/// The first line is the asciinema header (a JSON object); later lines are
+/// `[time, type, data]` arrays.
+fn cast_line_problem(line: &str) -> Option<String> {
+    let v: serde_json::Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => return Some(e.to_string()),
+    };
+    if v.is_object() {
+        return None;
+    }
+    match v.as_array() {
+        Some(arr)
+            if arr.len() >= 3
+                && (arr[0].is_number()
+                    || arr[0].as_str().is_some_and(|t| t.parse::<f64>().is_ok()))
+                && arr[1].is_string() =>
+        {
+            None
+        }
+        _ => Some("not a [time, type, data] cast event".into()),
+    }
+}
+
+/// Serialize writers to one session directory.
+///
+/// Shell hooks append from several short-lived processes; the encrypted log
+/// append is a read-modify-write (sequence numbers), so writers must not
+/// interleave. The lock is a file created with `create_new` (atomic);
+/// a crashed holder is detected by age and removed. Readers never take it.
+fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    /// Releases the lock only if it is still ours (a stale reclaim by
+    /// another process must not make us delete their lock).
+    struct Guard {
+        path: PathBuf,
+        content: String,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if fs::read_to_string(&self.path).map(|c| c == self.content).unwrap_or(false) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+    // A holder that is alive but slow (a huge append) must keep the lock:
+    // five minutes is far longer than any single operation.
+    const STALE: std::time::Duration = std::time::Duration::from_secs(300);
+    let path = dir.join(".session.lock");
+    let content = format!(
+        "{}-{}-{}-{}",
+        std::process::id(),
+        now_unix_ms(),
+        std::thread::current().name().unwrap_or("main"),
+        dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                f.write_all(content.as_bytes())?;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .map(|t| t.elapsed().map(|d| d > STALE).unwrap_or(false))
+                    .unwrap_or(false);
+                if stale {
+                    // Reclaim by rename: only one process can win the
+                    // rename, so two reclaimers cannot both enter.
+                    let tomb = dir.join(format!(".session.lock.stale-{}", now_unix_ms()));
+                    if fs::rename(&path, &tomb).is_ok() {
+                        let _ = fs::remove_file(&tomb);
+                    }
+                    continue;
+                }
+                if std::time::Instant::now() > deadline {
+                    return Err(CoreError::Other(format!(
+                        "session {} is locked by another screendoc process; retry shortly",
+                        dir.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let _guard = Guard { path, content };
+    f()
+}
+
+/// Replace `path` with `contents`, owner-only, atomically and never
+/// writing through a symlink.
+///
+/// The content goes to a private temp file in the same directory, which
+/// is then renamed over `path`: readers see either the old or the new
+/// file, never a half-written one, and a crash cannot leave the session
+/// without metadata. `rename` replaces a planted symlink instead of
+/// following it.
+fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::AtomicU64;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    // The trailing timestamp lets `cleanup_stale_temp` remove leftovers
+    // from a crashed process without touching a live writer's file.
+    let tmp = parent.join(format!(".{name}.tmp-{}-{n}-{}", std::process::id(), now_unix_ms()));
+    let _ = fs::remove_file(&tmp);
+    let result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
+        };
+        #[cfg(not(unix))]
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp);
+        let mut file = file?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
+    // The renamed entry is only durable after the directory itself is
+    // synced (best effort: not every platform/filesystem allows it).
+    #[cfg(unix)]
+    if let Ok(d) = fs::File::open(parent) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Remove temp files left in `dir` by a crashed writer.
+///
+/// Only files matching the writer's `.<name>.tmp-<pid>-<n>-<unix_ms>`
+/// pattern and older than an hour are removed: a live writer's file is
+/// young, and anything unrecognized is never touched.
+pub fn cleanup_stale_temp(dir: &Path) {
+    const STALE_MS: u64 = 3_600_000;
+    let now = now_unix_ms();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Exactly the writer's shape: .<name>.tmp-<pid>-<counter>-<unix_ms>.
+        // Anything else (user files that merely contain ".tmp-") is never
+        // touched.
+        let Some(rest) = name.strip_prefix('.').and_then(|n| n.split_once(".tmp-")) else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.1.split('-').collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.parse::<u64>().is_err()) {
+            continue;
+        }
+        let ts: u64 = parts[2].parse().expect("checked above");
+        if now.saturating_sub(ts) > STALE_MS {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +1389,7 @@ mod tests {
     fn test_meta() -> Meta {
         Meta {
             id: new_session_id(),
+            lifecycle: None,
             started_unix_ms: now_unix_ms(),
             shell: Some("bash".into()),
             cwd: None,
@@ -472,6 +1399,8 @@ mod tests {
             duration_ms: None,
             title: None,
             group: None,
+            event_schema: None,
+            git: None,
         }
     }
 
@@ -598,11 +1527,280 @@ mod tests {
         let s = Session::create(&m)?;
         let dir_mode = s.dir().symlink_metadata()?.permissions().mode();
         assert_eq!(dir_mode & 0o777, 0o700, "session dir must be 0700");
-        for f in ["events.jsonl", "markers.jsonl", "raw.cast"] {
+        for f in ["events.jsonl", "markers.jsonl", "raw.cast", "meta.json"] {
             let p = s.dir().join(f);
             let mode = p.symlink_metadata()?.permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "file {f} must be 0600");
         }
+        if s.is_encrypted() {
+            let mode =
+                s.dir().join(crate::encryption::ENCRYPTED_SIDECAR).metadata()?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "encrypted sidecar must be 0600");
+        }
+        s.remove()?;
+        Ok(())
+    }
+
+    /// A rewrite of session content keeps the file private.
+    #[test]
+    #[cfg(unix)]
+    fn rewrites_stay_private_on_unix() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        s.write_cast_text("replaced\n")?;
+        s.write_events_text("")?;
+        for p in [s.cast_path(), s.events_path()] {
+            let mode = p.symlink_metadata()?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{} must stay 0600", p.display());
+        }
+        s.remove()?;
+        Ok(())
+    }
+
+    /// Writing never follows a symlink planted at a content-file path.
+    #[test]
+    #[cfg(unix)]
+    fn writes_do_not_follow_planted_symlinks() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        let victim = s.dir().join("victim.txt");
+        fs::write(&victim, "keep me")?;
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600))?;
+        fs::remove_file(s.cast_path())?;
+        std::os::unix::fs::symlink(&victim, s.cast_path())?;
+        s.write_cast_text("attacker data")?;
+        assert_eq!(fs::read_to_string(&victim)?, "keep me", "symlink target must be untouched");
+        let mode = s.cast_path().symlink_metadata()?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_transitions_are_persisted() -> Result<()> {
+        use crate::event::Lifecycle;
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        assert_eq!(s.read_meta()?.state(), Lifecycle::Recording);
+        let guard = s.begin_finalize()?;
+        assert_eq!(s.read_meta()?.state(), Lifecycle::Finalizing);
+        guard.commit()?;
+        assert_eq!(s.read_meta()?.state(), Lifecycle::Finalized);
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_finalization_is_not_marked_finalized() -> Result<()> {
+        use crate::event::Lifecycle;
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        {
+            let _guard = s.begin_finalize()?;
+            // Simulate an error (or panic) mid-finalization: the guard is
+            // dropped without commit.
+        }
+        let state = s.read_meta()?.state();
+        assert_eq!(state, Lifecycle::RecoveryRequired);
+        assert!(state.needs_recovery());
+        assert_ne!(state, Lifecycle::Finalized);
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_meta_without_lifecycle_derives_state() {
+        use crate::event::Lifecycle;
+        let mut m = test_meta();
+        m.lifecycle = None;
+        m.duration_ms = Some(1234);
+        assert_eq!(m.state(), Lifecycle::Finalized);
+        m.duration_ms = None;
+        assert_eq!(m.state(), Lifecycle::Interrupted);
+    }
+
+    #[test]
+    fn metadata_rewrite_is_atomic() -> Result<()> {
+        // The temp file is renamed over meta.json: after a rewrite the
+        // session is still openable and no temp file is left behind.
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        s.mark(crate::event::Lifecycle::Interrupted)?;
+        s.mark(crate::event::Lifecycle::Finalized)?;
+        assert_eq!(Session::open(&m.id)?.read_meta()?.state(), crate::event::Lifecycle::Finalized);
+        let leftovers: Vec<_> = fs::read_dir(s.dir())?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files must remain: {leftovers:?}");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn recover_truncates_a_corrupt_plaintext_tail() -> Result<()> {
+        use crate::event::Lifecycle;
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        s.append_event(&Event::SessionStart {
+            at_ms: 0,
+            shell: Some("bash".into()),
+            size: crate::Size::default(),
+        })?;
+        // A half-written final line.
+        let mut text = fs::read_to_string(s.events_path())?;
+        text.push_str("{\"e\":\"session_end\",\"at_m");
+        fs::write(s.events_path(), text)?;
+
+        let dry = s.recover(true, true)?;
+        assert!(dry.dry_run);
+        assert!(dry.backups.is_empty());
+        assert!(dry.files.iter().any(|f| f.action == RecoveryAction::WouldTruncate));
+        // Dry run changed nothing.
+        assert!(fs::read_to_string(s.events_path())?.contains("session_end"));
+
+        let report = s.recover(false, true)?;
+        assert!(!report.backups.is_empty(), "the original must be backed up");
+        assert!(report.files.iter().any(|f| f.action == RecoveryAction::Truncated));
+        assert_eq!(s.read_events()?.len(), 1, "only the verified event remains");
+        assert_eq!(s.read_meta()?.state(), Lifecycle::Interrupted);
+
+        // Repeatable: a second pass finds nothing left to repair.
+        let again = s.recover(false, true)?;
+        assert!(!again.changed());
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn recover_salvages_a_truncated_encrypted_log() -> Result<()> {
+        use crate::event::Lifecycle;
+        let m = test_meta();
+        let s = Session::create_encrypted(&m)?;
+        for at in 0..3u64 {
+            s.append_event(&Event::Chapter {
+                at_ms: at,
+                title: format!("c{at}"),
+                source: crate::event::ChapterSource::Manual,
+            })?;
+        }
+        // Simulate a crash mid-write: cut inside the last record.
+        let len = s.events_path().metadata()?.len() as usize;
+        let bytes = fs::read(s.events_path())?;
+        fs::write(s.events_path(), &bytes[..len - 5])?;
+
+        let report = s.recover(false, true)?;
+        assert!(report.files.iter().any(|f| f.action == RecoveryAction::Truncated));
+        // The verified prefix is readable again and re-encrypted.
+        assert_eq!(s.read_events()?.len(), 2);
+        let raw = fs::read(s.events_path())?;
+        assert!(raw.starts_with(crate::encryption::MAGIC_V2));
+        assert_eq!(s.read_meta()?.state(), Lifecycle::Interrupted);
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn recover_leaves_unreadable_metadata_alone() -> Result<()> {
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        fs::write(s.meta_path(), b"not json")?;
+        let report = s.recover(false, true)?;
+        assert!(report.files.iter().any(|f| f.action == RecoveryAction::Corrupt));
+        assert_eq!(fs::read(s.meta_path())?, b"not json", "metadata must not be guessed");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn recover_refuses_ciphertext_without_marker() -> Result<()> {
+        let m = test_meta();
+        let s = Session::create_encrypted(&m)?;
+        s.append_event(&Event::Chapter {
+            at_ms: 0,
+            title: "x".into(),
+            source: crate::event::ChapterSource::Manual,
+        })?;
+        fs::remove_file(s.dir().join(crate::encryption::ENCRYPTED_SIDECAR))?;
+        // Reopen: the session's encrypted flag comes from the sidecar.
+        let s = Session::open(&m.id)?;
+        let before = fs::read(s.events_path())?;
+        let report = s.recover(false, true)?;
+        assert!(report.files.iter().any(|f| f.action == RecoveryAction::Corrupt));
+        assert_eq!(fs::read(s.events_path())?, before, "ciphertext must not be rewritten");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn stale_temp_files_are_cleaned_not_fresh_ones() -> Result<()> {
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        let stale = s.dir().join(".meta.json.tmp-1-0-0");
+        let fresh = s.dir().join(format!(".meta.json.tmp-1-0-{}", now_unix_ms()));
+        let unrelated = s.dir().join("notes.txt");
+        fs::write(&stale, b"x")?;
+        fs::write(&fresh, b"x")?;
+        fs::write(&unrelated, b"x")?;
+        cleanup_stale_temp(s.dir());
+        assert!(!stale.exists(), "an old temp file must be removed");
+        assert!(fresh.exists(), "a young temp file may belong to a live writer");
+        assert!(unrelated.exists(), "unrecognized files are never touched");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn recover_refuses_a_maybe_live_session_without_force() -> Result<()> {
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        s.append_event(&Event::SessionStart {
+            at_ms: 0,
+            shell: Some("bash".into()),
+            size: crate::Size::default(),
+        })?;
+        let refused = s.recover(false, false)?;
+        assert!(!refused.changed());
+        assert!(refused.files.iter().any(|f| f.detail.contains("--force")));
+        assert_eq!(s.read_meta()?.state(), crate::event::Lifecycle::Recording);
+        s.remove()?;
+        Ok(())
+    }
+
+    /// A finalized session whose log lost its completion record is not
+    /// silently read as a shorter stream; `recover` makes it honest again.
+    #[test]
+    fn incomplete_finalized_log_is_an_error_until_recovered() -> Result<()> {
+        use crate::event::Lifecycle;
+        let m = test_meta();
+        let s = Session::create_encrypted(&m)?;
+        s.append_event(&Event::Chapter {
+            at_ms: 1,
+            title: "x".into(),
+            source: crate::event::ChapterSource::Manual,
+        })?;
+        let guard = s.begin_finalize()?;
+        s.seal()?;
+        guard.commit()?;
+        assert_eq!(s.read_meta()?.state(), Lifecycle::Finalized);
+        // Rewrite the events log as an unsealed log with the same content.
+        let plain = s.read_events_text()?;
+        let key = s.key()?;
+        let mut log = crate::encryption::RecordLog::create(
+            &s.events_path(),
+            key,
+            crate::encryption::FileKind::Events,
+        )?;
+        log.append(plain.as_bytes())?; // no finish: no completion record
+        let err = s.read_events_text().unwrap_err();
+        assert!(format!("{err}").contains("recover"), "{err}");
+
+        let report = s.recover(false, false)?;
+        assert!(report.files.iter().any(|f| f.detail.contains("incomplete")));
+        assert_eq!(s.read_meta()?.state(), Lifecycle::Interrupted);
+        assert_eq!(s.read_events()?.len(), 1, "the verified content stays readable");
         s.remove()?;
         Ok(())
     }
