@@ -143,7 +143,9 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
     // A blocking read would keep a silent command (`sleep 600`) running
     // after SIGTERM; read in a helper thread and poll with a timeout so
     // the stop flag is always honored promptly.
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    // Bounded: the reader blocks when persistence falls behind, so memory
+    // cannot grow with the backlog.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
@@ -197,6 +199,7 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
         }
     }
 
+    drop(rx);
     let exit_status = if interrupted {
         let _ = child.kill();
         child.wait().unwrap_or_else(|_| portable_pty::ExitStatus::with_signal("SIGTERM"))
@@ -234,7 +237,7 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
 
     session.append_event(&Event::SessionEnd { at_ms: end_ms, reason })?;
     let guard = session.begin_finalize()?;
-    session.save_meta(&finalized)?;
+    session.save_finalizing_meta(&finalized)?;
     session.seal()?;
     cast.finish()?;
     guard.commit()?;
@@ -323,7 +326,9 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
     // drains finish (end-of-stream on both pipes).
     let stdout = child.stdout.take().expect("stdout was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    // Bounded: the reader blocks when persistence falls behind, so memory
+    // cannot grow with the backlog.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
     {
         let txo = tx.clone();
         std::thread::spawn(move || drain_pipe(stdout, txo));
@@ -371,6 +376,7 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
         }
     }
 
+    drop(rx);
     let exit_status = if interrupted {
         let _ = child.kill();
         child.wait().unwrap_or_else(|_| std::process::ExitStatus::from_raw(1))
@@ -378,12 +384,14 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
         child.wait().context("failed to wait on child")?
     };
     let end_ms = t0.elapsed().as_millis() as u64;
+    drop(rx);
     let code = exit_status.code().unwrap_or(0) as i32;
 
-    if !interrupted && commands == 0 {
+    if !interrupted && storage_error.is_none() && commands == 0 {
         // The native Windows shells emit no OSC-90 markers, so synthesize the
         // single command event (and its auto-chapter) from the exit code
-        // once, mirroring what the bash demuxer path records on Unix.
+        // once, mirroring what the bash demuxer path records on Unix. On a
+        // full disk the storage handler below runs first (no extra write).
         let marker =
             sdoc_core::Marker::Cmd { seq: 1, exit_code: code, command: command_label.clone() };
         for ev in marker.to_events(end_ms) {
@@ -418,7 +426,7 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
 
     session.append_event(&Event::SessionEnd { at_ms: end_ms, reason })?;
     let guard = session.begin_finalize()?;
-    session.save_meta(&finalized)?;
+    session.save_finalizing_meta(&finalized)?;
     session.seal()?;
     cast.finish()?;
     guard.commit()?;

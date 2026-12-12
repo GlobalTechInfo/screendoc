@@ -107,6 +107,11 @@ only known shapes. Review the recording (`screendoc play <id>`) as well.
 
 ## Sharing artifacts
 
+- In tmux mode the live pane capture (`raw.bin`) is written by tmux
+  itself, so it is plaintext inside the session directory even with
+  `--encrypt` (owner-only, 0600). It is demuxed into the encrypted cast and
+  deleted on a clean stop; an unclean stop leaves it for recovery, and
+  `screendoc rm` deletes it with the session.
 - The **cast**, **HTML player**, **Markdown** and **JSON** exports contain
   the recorded text. The HTML player embeds it as escaped JSON in a
   self-contained page (it does not execute recorded text), but opening

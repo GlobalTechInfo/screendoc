@@ -5,36 +5,26 @@
 # below is reviewed and narrow: it matches a known fixture, not a
 # directory or a generic pattern.
 #
+# Uses the singular `[allowlist]` table: the gitleaks version pinned by the
+# CI action (8.24.3) ignores the newer global `[[allowlists]]` syntax.
+#
 # Run locally: gitleaks detect --source . (or `gitleaks git`).
 #
 # Residual risk: a path allowlist would also hide a *real* credential
 # committed to an allowed file. These files are test-only and reviewed;
-# keep the list minimal, and prefer a value-based allowlist when the
-# scanner version supports it.
+# keep the list minimal.
 title = "screendoc"
 [extend]
 useDefault = true
 
-[[allowlists]]
-description = "PGP public key: public material by design"
-paths = ['''PGP-KEY\.asc$''']
-
-[[allowlists]]
-description = "Redaction fixtures in sdoc-core unit tests"
-paths = ['''crates/sdoc-core/src/redact\.rs$''']
-
-[[allowlists]]
-description = "Fake credentials asserted in the CLI e2e suite"
-paths = ['''crates/screendoc/tests/e2e\.rs$''']
-
-[[allowlists]]
-description = "Fake secret in the redaction example script"
-paths = ['''examples/02-chapters-redact\.sh$''']
-
-[[allowlists]]
-description = "Vendored third-party xterm.js bundle (false positive, not ours)"
-paths = ['''crates/sdoc-render/static/xterm/''']
-
-[[allowlists]]
-description = "Local build output; untracked and gitignored, never committed"
-paths = ['''^target/''']
+[allowlist]
+description = "Synthetic credentials in tests/examples, the PGP public key, vendored code and build output"
+paths = [
+  '''PGP-KEY\.asc$''',
+  '''crates/sdoc-core/src/redact\.rs$''',
+  '''crates/sdoc-core/src/inspect\.rs$''',
+  '''crates/screendoc/tests/e2e\.rs$''',
+  '''examples/02-chapters-redact\.sh$''',
+  '''crates/sdoc-render/static/xterm/''',
+  '''^target/''',
+]

@@ -104,7 +104,7 @@ pub fn off(id: Option<&str>) -> Result<OffSummary, CoreError> {
         finalized.duration_ms = Some(now_unix_ms().saturating_sub(started));
     }
     let guard = session.begin_finalize()?;
-    session.save_meta(&finalized)?;
+    session.save_finalizing_meta(&finalized)?;
     session.seal()?;
     guard.commit()?;
     Session::clear_active(session.id())?;

@@ -576,23 +576,34 @@
   function buildSearchIndex() {
     const idx = [];
     // Reassemble logical lines: output arrives in arbitrary chunks, and a
-    // line split across two cast events must still be findable. Timestamp
-    // is the start of the line; ANSI styling is stripped for matching.
-    let pending = "";
+    // line split across two cast events must still be findable. Each chunk
+    // is scanned once (never the whole accumulated line), fragments are
+    // joined once per completed line, and the timestamp is the start of the
+    // line. ANSI styling is stripped for matching.
+    let parts = [];
     let pendingT = 0;
+    const flushLine = (tail) => {
+      parts.push(tail);
+      idx.push({ tMs: pendingT, kind: "output", text: stripAnsi(parts.join("")) });
+      parts = [];
+    };
     for (const ev of cast) {
       if (ev[1] !== "o" && ev[1] !== "i") continue;
-      if (!pending) pendingT = ev[0] * 1000;
-      pending += ev[2];
+      if (!parts.length) pendingT = ev[0] * 1000;
+      let piece = ev[2];
       let nl;
-      while ((nl = pending.indexOf("\n")) !== -1) {
-        const line = pending.slice(0, nl);
-        pending = pending.slice(nl + 1);
-        idx.push({ tMs: pendingT, kind: "output", text: stripAnsi(line) });
-        if (pending) pendingT = ev[0] * 1000;
+      while ((nl = piece.indexOf("\n")) !== -1) {
+        flushLine(piece.slice(0, nl));
+        piece = piece.slice(nl + 1);
+        if (piece) pendingT = ev[0] * 1000;
+      }
+      if (piece) {
+        parts.push(piece);
+        // Keep the fragment list short for a pathological newline-free stream.
+        if (parts.length > 64) parts = [parts.join("")];
       }
     }
-    if (pending) idx.push({ tMs: pendingT, kind: "output", text: stripAnsi(pending) });
+    if (parts.length) idx.push({ tMs: pendingT, kind: "output", text: stripAnsi(parts.join("")) });
     for (const it of items) {
       idx.push({ tMs: it.tMs, kind: it.seq != null ? "command" : "chapter", text: it.title || "", fail: it.fail });
     }

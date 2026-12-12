@@ -1109,6 +1109,10 @@ fn record_captures_git_context() {
             .arg("-C")
             .arg(&repo)
             .args(args)
+            // Never target the outer repository through inherited vars.
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .status()
             .expect("run git");
         assert!(st.success(), "git {args:?}");

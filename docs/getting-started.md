@@ -15,9 +15,10 @@ package manager is available):
 curl -fsSL https://raw.githubusercontent.com/GlobalTechInfo/screendoc/main/scripts/install.sh | bash
 ```
 
-**Windows** (PowerShell):
+**Windows** (PowerShell, from a checkout of the repository):
 
 ```powershell
+git clone https://github.com/GlobalTechInfo/screendoc && cd screendoc
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
@@ -122,9 +123,17 @@ directory back.
 screendoc list                 # a session not finalized is flagged
 screendoc recover              # list sessions needing recovery
 screendoc recover <id> --dry-run
-screendoc recover <id>         # repair (originals are backed up)
+screendoc recover <id>         # finalized sessions: repair directly
+screendoc recover <id> --force # killed recorder: see below
 screendoc validate <id>        # check against the format schema
 ```
+
+A killed recorder leaves its session in `recording` (or `finalizing`).
+Find its id with `screendoc list`, make sure the recorder is really
+stopped, then run `screendoc recover <id> --force`: without `--force`
+recovery refuses a session that might still be live, and refuses a
+repair of an in-progress state. Originals are backed up inside the
+session before anything is rewritten.
 
 Recovery keeps only data that can be safely interpreted and never
 invents missing output.

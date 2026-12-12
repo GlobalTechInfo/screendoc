@@ -71,7 +71,9 @@ share one rasterization/ffmpeg pass; text exporters work from the view.
 3. Handle it in the `export` match (text exporters read from the
    `SessionView`; set-based exporters group in the shared pass).
 4. Add the CLI flag to `ExportArgs` in `crates/screendoc/src/cli.rs`
-   (both `render` and `export` get it automatically through the flatten).
+   (both `render` and `export` get it automatically through the flatten),
+   then wire it in `RenderFlags::from_export` and `RenderFlags::exporters`
+   in `run.rs` - clap accepting a flag does nothing until it is mapped.
 5. Add tests in `export.rs` using the common `sample_session` fixture.
 6. Regenerate the CLI reference:
    `UPDATE_CLI_REF=1 cargo test -p screendoc --test cli_reference`.

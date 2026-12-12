@@ -215,9 +215,15 @@ pub enum Lifecycle {
 impl Lifecycle {
     /// Whether this state needs `screendoc recover` (or manual review).
     pub fn needs_recovery(self) -> bool {
+        // `recording` too: a crashed recorder leaves it behind. `recover`
+        // refuses to repair it without `--force` (it may still be live).
         matches!(
             self,
-            Self::Finalizing | Self::Interrupted | Self::Corrupt | Self::RecoveryRequired
+            Self::Recording
+                | Self::Finalizing
+                | Self::Interrupted
+                | Self::Corrupt
+                | Self::RecoveryRequired
         )
     }
 }

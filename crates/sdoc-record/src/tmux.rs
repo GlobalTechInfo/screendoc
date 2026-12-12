@@ -131,7 +131,23 @@ pub fn start(target: Option<&str>, encrypt: bool) -> Result<TmuxRecorder> {
     session.set_active()?;
 
     let raw_path = session.dir().join("raw.bin");
-    File::create(&raw_path)?;
+    {
+        // Owner-only: this is the live pane capture, plaintext even for
+        // encrypted sessions (tmux writes it), removed on a clean stop.
+        #[cfg(unix)]
+        let f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&raw_path)?
+        };
+        #[cfg(not(unix))]
+        let f = File::create(&raw_path)?;
+        drop(f);
+    }
     let raw = OpenOptions::new().read(true).open(&raw_path)?;
 
     let pipe_cmd =
@@ -382,6 +398,10 @@ impl TmuxRecorder {
             })?;
         }
 
+        // The raw capture is plaintext; once its content is demuxed into
+        // the (possibly encrypted) cast it must not stay on disk.
+        let _ = std::fs::remove_file(self.session.dir().join("raw.bin"));
+
         let end_ms = now_unix_ms().saturating_sub(self.t0_unix_ms);
         self.session
             .append_event(&Event::SessionEnd { at_ms: end_ms, reason: "stopped".into() })?;
@@ -389,7 +409,7 @@ impl TmuxRecorder {
         let mut finalized = meta;
         finalized.duration_ms = Some(end_ms);
         let guard = self.session.begin_finalize()?;
-        self.session.save_meta(&finalized)?;
+        self.session.save_finalizing_meta(&finalized)?;
         self.session.seal()?;
         self.cast.finish()?;
         guard.commit()?;

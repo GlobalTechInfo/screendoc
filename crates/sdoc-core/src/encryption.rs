@@ -249,7 +249,14 @@ impl SessionKey {
                 fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
             f.write_all(key)?;
             f.sync_all()?;
-            fs::hard_link(&tmp, path)
+            fs::hard_link(&tmp, path)?;
+            // A synced file is not durable until its directory entry is:
+            // a power loss could otherwise lose the key name while the
+            // encrypted sessions survive.
+            if let Ok(d) = fs::File::open(parent) {
+                d.sync_all()?;
+            }
+            Ok(())
         })();
         let _ = fs::remove_file(&tmp);
         result.map_err(|e| CoreError::Other(format!("failed to create key file: {e}")))?;

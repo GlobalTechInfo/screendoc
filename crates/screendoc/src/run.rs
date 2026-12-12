@@ -993,13 +993,18 @@ fn import(file: &Path, title: &Option<String>, json: bool) -> Result<i32> {
         git: None,
     };
     let session = sdoc_core::Session::create(&meta)?;
+    // Enter finalization before writing content: if any write fails, the
+    // guard marks the session recovery_required instead of leaving a
+    // half-written session that looks merely "recording".
+    let guard = session.begin_finalize()?;
 
     // Rewrite the (possibly v3) cast into screendoc's v2 byte stream.
     let mut writer = sdoc_core::CastWriter::new(&session.cast_path(), size)?;
     for ev in &parsed.events {
         let at_ms = (ev.t * 1000.0) as u64;
         match ev.ty.as_str() {
-            "o" | "i" => writer.output(at_ms, &ev.data)?,
+            "o" => writer.output(at_ms, &ev.data)?,
+            "i" => writer.input(at_ms, &ev.data)?,
             "r" => {
                 if let Some((c, r)) = sdoc_render::video::parse_resize(&ev.data) {
                     writer.resize(at_ms, sdoc_core::Size { cols: c, rows: r })?;
@@ -1024,7 +1029,7 @@ fn import(file: &Path, title: &Option<String>, json: bool) -> Result<i32> {
     let at_ms = (last * 1000.0) as u64;
     session.append_event(&Event::SessionEnd { at_ms, reason: "imported".into() })?;
     session.seal()?;
-    session.begin_finalize()?.commit()?;
+    guard.commit()?;
 
     if json {
         println!("{}", serde_json::json!({ "id": id }));
@@ -1474,7 +1479,7 @@ fn stop(session: &Option<String>) -> Result<i32> {
             finalized.duration_ms = Some(at_ms);
         }
         let guard = sess.begin_finalize()?;
-        sess.save_meta(&finalized)?;
+        sess.save_finalizing_meta(&finalized)?;
         sess.seal()?;
         guard.commit()?;
         Session::clear_active(sess.id())?;

@@ -188,7 +188,12 @@ pub fn render_markdown(
         }
 
         if opts.sections.output {
-            let clean = clean_output(&seg.output);
+            // Detect on the ANSI-normalized text first (a CR may still
+            // separate an assignment label from its value), then again on the
+            // final visible text so cleanup cannot introduce an unscanned
+            // match. A value masked in the first pass is not re-counted.
+            let pre = apply_policy(&strip_ansi(&seg.output), opts.secrets, &mut red);
+            let clean = clean_output(&pre);
             let clean = apply_policy(&clean, opts.secrets, &mut red);
             if !clean.trim().is_empty() {
                 let fence = fence_for(&clean);
@@ -340,10 +345,12 @@ fn build_segments(events: &[Event], parsed: &sdoc_core::ParsedCast) -> Vec<Segme
         });
     }
 
+    // Only terminal output: input events can carry unechoed text (e.g. a
+    // password) that must not end up in a documentation transcript.
     let mut outputs: Vec<(u64, String)> = parsed
         .events
         .iter()
-        .filter(|ev| ev.ty == "o" || ev.ty == "i")
+        .filter(|ev| ev.ty == "o")
         .map(|ev| ((ev.t * 1000.0).round() as u64, ev.data.clone()))
         .collect();
     outputs.sort_by_key(|o| o.0);

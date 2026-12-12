@@ -59,6 +59,16 @@ impl CastWriter {
         self.write_event(&ev)
     }
 
+    /// Append an input event at the given time (empty input is skipped,
+    /// like output).
+    pub fn input(&mut self, at_ms: u64, data: &str) -> std::io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let ev = serde_json::json!([fmt_time(at_ms), "i", data]);
+        self.write_event(&ev)
+    }
+
     /// Append a resize event at the given time.
     pub fn resize(&mut self, at_ms: u64, size: Size) -> std::io::Result<()> {
         let ev = serde_json::json!([fmt_time(at_ms), "r", format!("{}x{}", size.cols, size.rows)]);

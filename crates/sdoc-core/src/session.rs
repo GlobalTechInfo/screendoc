@@ -389,6 +389,15 @@ impl Session {
         self.save_meta(&meta)
     }
 
+    /// Persist finalized metadata (duration, end event) while keeping the
+    /// `finalizing` state: only [`FinalizeGuard::commit`] moves it to
+    /// `finalized`, so a kill in between stays visible to recovery.
+    pub fn save_finalizing_meta(&self, meta: &Meta) -> Result<()> {
+        let mut m = meta.clone();
+        m.lifecycle = Some(crate::event::Lifecycle::Finalizing);
+        self.save_meta(&m)
+    }
+
     /// Start finalization: persists `finalizing` and returns a guard
     /// that persists `finalized` on [`FinalizeGuard::commit`], or
     /// `recovery_required` if dropped without committing (an error or
@@ -573,11 +582,28 @@ impl Session {
             report.lifecycle_after = before;
             return Ok(report);
         }
-        let cast = self.recover_log_file(&self.cast_path(), "raw.cast", dry_run, &mut report)?;
-        let events =
-            self.recover_log_file(&self.events_path(), "events.jsonl", dry_run, &mut report)?;
-        let markers =
-            self.recover_log_file(&self.markers_path(), "markers.jsonl", dry_run, &mut report)?;
+        let (cast, events, markers) = if dry_run {
+            (
+                self.recover_log_file(&self.cast_path(), "raw.cast", true, &mut report)?,
+                self.recover_log_file(&self.events_path(), "events.jsonl", true, &mut report)?,
+                self.recover_log_file(&self.markers_path(), "markers.jsonl", true, &mut report)?,
+            )
+        } else {
+            // Serialize with appenders: a bookmark that reported success must
+            // not be overwritten by the repaired prefix.
+            with_session_lock(self.dir(), || {
+                Ok((
+                    self.recover_log_file(&self.cast_path(), "raw.cast", false, &mut report)?,
+                    self.recover_log_file(&self.events_path(), "events.jsonl", false, &mut report)?,
+                    self.recover_log_file(
+                        &self.markers_path(),
+                        "markers.jsonl",
+                        false,
+                        &mut report,
+                    )?,
+                ))
+            })?
+        };
         let lost_data = cast || events || markers;
 
         let after = if lost_data {
@@ -629,6 +655,20 @@ impl Session {
             }
         };
         if bytes.is_empty() {
+            if self
+                .read_meta()
+                .map(|m| m.state() == crate::event::Lifecycle::Finalized)
+                .unwrap_or(false)
+            {
+                // Created with the session and sealed at finalization: an
+                // empty file means the content was truncated away.
+                report.files.push(FileRecovery {
+                    file: name.into(),
+                    action: RecoveryAction::Untouched,
+                    detail: "empty although the session was finalized (truncated?)".into(),
+                });
+                return Ok(true);
+            }
             report.files.push(FileRecovery {
                 file: name.into(),
                 action: RecoveryAction::Untouched,
@@ -1181,7 +1221,14 @@ fn cast_line_problem(line: &str) -> Option<String> {
         return None;
     }
     match v.as_array() {
-        Some(arr) if arr.len() >= 3 && arr[0].is_number() && arr[1].is_string() => None,
+        Some(arr)
+            if arr.len() >= 3
+                && (arr[0].is_number()
+                    || arr[0].as_str().is_some_and(|t| t.parse::<f64>().is_ok()))
+                && arr[1].is_string() =>
+        {
+            None
+        }
         _ => Some("not a [time, type, data] cast event".into()),
     }
 }
@@ -1193,25 +1240,50 @@ fn cast_line_problem(line: &str) -> Option<String> {
 /// interleave. The lock is a file created with `create_new` (atomic);
 /// a crashed holder is detected by age and removed. Readers never take it.
 fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    struct Guard(PathBuf);
+    /// Releases the lock only if it is still ours (a stale reclaim by
+    /// another process must not make us delete their lock).
+    struct Guard {
+        path: PathBuf,
+        content: String,
+    }
     impl Drop for Guard {
         fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
+            if fs::read_to_string(&self.path).map(|c| c == self.content).unwrap_or(false) {
+                let _ = fs::remove_file(&self.path);
+            }
         }
     }
-    const STALE: std::time::Duration = std::time::Duration::from_secs(60);
+    // A holder that is alive but slow (a huge append) must keep the lock:
+    // five minutes is far longer than any single operation.
+    const STALE: std::time::Duration = std::time::Duration::from_secs(300);
     let path = dir.join(".session.lock");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let content = format!(
+        "{}-{}-{}-{}",
+        std::process::id(),
+        now_unix_ms(),
+        std::thread::current().name().unwrap_or("main"),
+        dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => break,
+            Ok(mut f) => {
+                use std::io::Write as _;
+                f.write_all(content.as_bytes())?;
+                break;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let stale = fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .map(|t| t.elapsed().map(|d| d > STALE).unwrap_or(false))
                     .unwrap_or(false);
                 if stale {
-                    let _ = fs::remove_file(&path);
+                    // Reclaim by rename: only one process can win the
+                    // rename, so two reclaimers cannot both enter.
+                    let tomb = dir.join(format!(".session.lock.stale-{}", now_unix_ms()));
+                    if fs::rename(&path, &tomb).is_ok() {
+                        let _ = fs::remove_file(&tomb);
+                    }
                     continue;
                 }
                 if std::time::Instant::now() > deadline {
@@ -1225,7 +1297,7 @@ fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> 
             Err(e) => return Err(e.into()),
         }
     }
-    let _guard = Guard(path);
+    let _guard = Guard { path, content };
     f()
 }
 
@@ -1266,6 +1338,12 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result?;
+    // The renamed entry is only durable after the directory itself is
+    // synced (best effort: not every platform/filesystem allows it).
+    #[cfg(unix)]
+    if let Ok(d) = fs::File::open(parent) {
+        let _ = d.sync_all();
+    }
     Ok(())
 }
 
