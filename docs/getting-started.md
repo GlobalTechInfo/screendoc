@@ -56,8 +56,10 @@ Three ways, pick one:
 
 - `screendoc record bash` - a fresh recorded shell in a pty.
 - `screendoc on` … `screendoc off` - ambient recording of your *current*
-  shell (bash/zsh/fish; `screendoc on` prints the `eval` line to run,
-  e.g. `eval "$(screendoc hook-script bash)"`).
+  shell (bash/zsh/fish; `screendoc on` prints the line to run:
+  `eval "$(screendoc hook-script bash)"` for bash/zsh, or
+  `screendoc hook-script fish | source` for fish, which works on every
+  supported fish version).
 - `screendoc record --tmux` - stream an existing tmux pane without a
   wrapper (needs tmux).
 
@@ -116,8 +118,9 @@ screendoc rm <id>                     # delete one session
 
 Back up `~/.screendoc` **and** `~/.screendoc/key` (without the key,
 encrypted sessions are unreadable forever), plus the configuration file
-(`~/.config/screendoc/config.toml`, or the platform path from
-[configuration.md](configuration.md)): restoring only the data directory would lose
+(`$XDG_CONFIG_HOME/screendoc/config.toml`, or `~/.config/screendoc/config.toml`
+when `XDG_CONFIG_HOME` is unset; other platforms: [configuration.md](configuration.md)):
+restoring only the data directory would lose
 settings such as `encrypt = true`. Restore is copying both back.
 
 ## 10. Diagnose and recover an interrupted recording

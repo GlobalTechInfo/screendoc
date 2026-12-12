@@ -2,9 +2,11 @@
 
 ## Config file
 
-`~/.config/screendoc/config.toml` (`dirs::config_dir()`, so on macOS
+`~/.config/screendoc/config.toml` - or, on Linux, wherever
+`XDG_CONFIG_HOME` points (`$XDG_CONFIG_HOME/screendoc/config.toml`). It is
+`dirs::config_dir()`, so on macOS it is
 `~/Library/Application Support/screendoc/config.toml` and on Windows
-`%APPDATA%\screendoc\config.toml`).
+`%APPDATA%\screendoc\config.toml`.
 
 Every key is optional; missing keys use the defaults. An unreadable or
 invalid file is ignored silently (defaults apply). Inspect and edit with:

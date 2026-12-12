@@ -63,7 +63,13 @@ pub fn on(opts: &OnOptions) -> Result<OnResult, CoreError> {
         if opts.encrypt { Session::create_encrypted(&meta)? } else { Session::create(&meta)? };
     session.set_active()?;
 
-    let eval = format!("eval \"$(screendoc hook-script {shell})\"");
+    // fish uses `(cmd)` (or `$(cmd)` only from 3.4) for command substitution;
+    // piping into `source` works on every supported fish.
+    let eval = if shell == "fish" {
+        "screendoc hook-script fish | source".to_string()
+    } else {
+        format!("eval \"$(screendoc hook-script {shell})\"")
+    };
     Ok(OnResult { session, shell, eval })
 }
 
