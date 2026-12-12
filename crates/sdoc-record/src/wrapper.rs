@@ -387,7 +387,6 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
         child.wait().context("failed to wait on child")?
     };
     let end_ms = t0.elapsed().as_millis() as u64;
-    drop(rx);
     let code = exit_status.code().unwrap_or(0) as i32;
 
     if !interrupted && storage_error.is_none() && commands == 0 {
@@ -445,7 +444,7 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
 /// Runs on a dedicated thread so a blocked read cannot stall the main loop.
 /// The drain returns once the write side is closed.
 #[cfg(windows)]
-fn drain_pipe<R>(mut pipe: R, tx: std::sync::mpsc::Sender<Vec<u8>>)
+fn drain_pipe<R>(mut pipe: R, tx: std::sync::mpsc::SyncSender<Vec<u8>>)
 where
     R: Read + Send + 'static,
 {
