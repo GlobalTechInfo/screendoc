@@ -228,6 +228,9 @@ fn run_wrapper_pty(opts: &WrapperOptions) -> Result<WrapperSummary> {
         finalized.lifecycle = Some(sdoc_core::Lifecycle::Interrupted);
         let _ = session.save_meta(&finalized);
         let _ = cast.finish();
+        // Release the active pointer so the suggested recovery is not
+        // refused as "possibly live" (it only clears our own id).
+        let _ = Session::clear_active(session.id());
         let id = session.id().to_string();
         return Err(e.context(format!(
             "storage full while recording; the partial session {id} is kept. \
@@ -417,6 +420,9 @@ fn run_wrapper_pipes(opts: &WrapperOptions) -> Result<WrapperSummary> {
         finalized.lifecycle = Some(sdoc_core::Lifecycle::Interrupted);
         let _ = session.save_meta(&finalized);
         let _ = cast.finish();
+        // Release the active pointer so the suggested recovery is not
+        // refused as "possibly live" (it only clears our own id).
+        let _ = Session::clear_active(session.id());
         let id = session.id().to_string();
         return Err(e.context(format!(
             "storage full while recording; the partial session {id} is kept. \

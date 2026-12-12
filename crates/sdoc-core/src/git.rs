@@ -71,6 +71,13 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Inherited location variables (e.g. inside a Git hook) would make
+        // git ignore -C and report the caller's repository instead.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_PREFIX")
         .output()
         .ok()?;
     if !out.status.success() {
