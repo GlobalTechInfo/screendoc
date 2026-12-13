@@ -385,7 +385,7 @@ pub enum Command {
     ///
     /// Give a regular expression, `--secret` (built-in credential
     /// detectors), `--rules FILE` (custom rule lines), or any combination.
-    /// Docs: https://globaltechinfo.github.io/screendoc/security-and-privacy.md
+    /// Docs: <https://globaltechinfo.github.io/screendoc/security-and-privacy.md>
     Redact {
         /// The session id.
         id: String,
@@ -420,7 +420,7 @@ pub enum Command {
     /// Preflight a session before sharing: scan for likely secrets.
     ///
     /// Read-only unless --apply is given (which redacts after review).
-    /// Docs: https://globaltechinfo.github.io/screendoc/security-and-privacy.md
+    /// Docs: <https://globaltechinfo.github.io/screendoc/security-and-privacy.md>
     /// Exit codes: 0 = clean (every artifact inspected), 1 = findings,
     /// 2 = scan error, 3 = incomplete (an artifact could not be inspected;
     /// --apply refuses in that case).
@@ -462,7 +462,7 @@ pub enum Command {
     /// Inspect or repair sessions left in a non-finalized state.
     ///
     /// Without an id, lists the sessions that need recovery.
-    /// Docs: https://globaltechinfo.github.io/screendoc/security-and-privacy.md
+    /// Docs: <https://globaltechinfo.github.io/screendoc/security-and-privacy.md>
     Recover {
         /// The session id (omit to list sessions needing recovery).
         id: Option<String>,

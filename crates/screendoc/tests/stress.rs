@@ -122,17 +122,24 @@ fn concurrent_bookmarks_are_not_lost() {
     let s = Session::create_encrypted(&test_meta()).expect("encrypted session");
     let mut kids = Vec::new();
     for i in 0..6 {
-        kids.push(
+        kids.push((
+            format!("note-{i}"),
             Command::new(bin())
                 .args(["bookmark", &format!("note-{i}"), "--session", s.id(), "--at", "0"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
-        );
+        ));
     }
-    for mut k in kids {
-        assert!(k.wait().unwrap().success());
+    for (name, k) in kids {
+        let out = k.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "bookmark {name} failed: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     let events = s.read_events().expect("log still readable");
     let notes: Vec<&str> = events
@@ -196,7 +203,8 @@ fn stale_lock_is_reclaimed() {
     // Age it past the staleness window.
     assert!(
         Command::new("touch")
-            .args(["-d", "10 minutes ago", lockfile.to_str().unwrap()])
+            // -t is portable (GNU and BSD); a 2020 timestamp is definitely stale.
+            .args(["-t", "202001010000", lockfile.to_str().unwrap()])
             .status()
             .unwrap()
             .success()
