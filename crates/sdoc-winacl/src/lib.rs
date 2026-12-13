@@ -111,6 +111,28 @@ mod imp {
         }
     }
 
+    /// A well-known SID (e.g. `S-1-5-32-544`) as owned bytes.
+    fn well_known_sid(s: &str) -> Option<Vec<u8>> {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+        let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut psid: PSID = null_mut();
+        // SAFETY: the string is NUL-terminated; on success `psid` is a SID
+        // that is copied and freed below.
+        let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut psid) };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `psid` is a valid SID returned by the API.
+        let len = unsafe { GetLengthSid(psid) } as usize;
+        let mut out = vec![0u8; len];
+        // SAFETY: both buffers are valid for `len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(psid.cast::<u8>(), out.as_mut_ptr(), len);
+            LocalFree(psid.cast());
+        }
+        Some(out)
+    }
+
     /// A NUL-terminated UTF-16 path.
     fn wide(path: &Path) -> Vec<u16> {
         OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect()
@@ -190,12 +212,21 @@ mod imp {
         }
         let result = (|| {
             // The owner can always rewrite the DACL, so an ACL is only as
-            // strong as the owner check.
-            // SAFETY: `owner` comes from the security descriptor above and
-            // both SIDs are valid for the duration of the call.
-            let owner_ok = unsafe { EqualSid(owner, user.as_psid()) };
-            if owner_ok == 0 {
-                return Err(std::io::Error::other("owner is not the current user"));
+            // strong as the owner check. Administrators and SYSTEM are
+            // accepted: they can take ownership regardless (and elevated
+            // runners legitimately create files owned by Administrators).
+            let owner_is = |sid: &[u8]| {
+                // SAFETY: both SIDs are valid; EqualSid does not mutate them.
+                let same = unsafe { EqualSid(owner, sid.as_ptr().cast_mut().cast()) };
+                same != 0
+            };
+            let owner_ok = owner_is(&user.0)
+                || well_known_sid("S-1-5-32-544").is_some_and(|s| owner_is(&s))
+                || well_known_sid("S-1-5-18").is_some_and(|s| owner_is(&s));
+            if !owner_ok {
+                return Err(std::io::Error::other(
+                    "owner is neither the current user nor a system principal",
+                ));
             }
             if dacl.is_null() {
                 return Err(std::io::Error::other("no DACL: every user has access"));
