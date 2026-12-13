@@ -85,26 +85,35 @@ fn sdir() -> std::path::PathBuf {
 }
 
 /// A read with a missing key must fail and must never mint a new key.
+///
+/// Runs in a child process with an isolated store (`SCREENDOC_DATA_ROOT`),
+/// so the real key is never touched.
 #[test]
 fn reads_never_create_a_key() {
     let _g = lock();
-    let s = Session::create_encrypted(&test_meta(None)).expect("encrypted session");
-    let key_path = sdoc_core::SessionKey::key_path();
-    let saved = std::fs::read(&key_path).ok();
-    std::fs::remove_file(&key_path).expect("remove key for the test");
-    let res = s.read_cast_text();
-    let created = key_path.exists();
-    if let Some(bytes) = saved {
-        std::fs::write(&key_path, bytes).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-    }
-    assert!(res.is_err(), "reading without the key must fail");
-    assert!(!created, "a read must never create a key");
-    s.remove().unwrap();
+    let root = std::env::temp_dir().join(format!("sdoc-isolated-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let run = |args: &[&str]| -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_screendoc"))
+            .args(args)
+            .env("SCREENDOC_DATA_ROOT", &root)
+            .output()
+            .expect("run screendoc")
+    };
+    assert!(run(&["record", "--size", "40x6", "--encrypt", "echo", "hi"]).status.success());
+    let entry = std::fs::read_dir(root.join("sessions"))
+        .expect("sessions dir")
+        .flatten()
+        .next()
+        .expect("one session");
+    let id = entry.file_name().to_string_lossy().into_owned();
+    let key = root.join("key");
+    assert!(key.exists(), "recording with --encrypt creates the key");
+    std::fs::remove_file(&key).expect("remove the isolated key");
+    let read = run(&["play", &id, "--fast"]);
+    assert!(!read.status.success(), "reading without the key must fail");
+    assert!(!key.exists(), "a read must never create a key");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A symlinked session directory is never opened, read or cleaned.

@@ -31,6 +31,9 @@ pub struct RedactSummary {
     pub marker_replacements: usize,
     /// Matches replaced in session metadata (title, group, cwd).
     pub meta_replacements: usize,
+    /// Matches replaced in other persisted text artifacts (hook scripts,
+    /// scratch files).
+    pub aux_replacements: usize,
     /// Files inspected by this pass, in order.
     pub files_inspected: Vec<String>,
     /// Per-rule hit counts (empty for single-pattern redaction).
@@ -44,6 +47,7 @@ impl RedactSummary {
             + self.event_replacements
             + self.marker_replacements
             + self.meta_replacements
+            + self.aux_replacements
     }
 }
 
@@ -288,6 +292,42 @@ fn compute_redaction(
         // An unreadable capture is not "done": fail instead of claiming a
         // successful redaction that skipped it.
         Err(e) => return Err(e.into()),
+    }
+
+    // Every other inventoried text artifact (hook scripts, scratch files,
+    // the journal): a match there must not survive a successful redaction.
+    // Staging areas of an interrupted transaction are left to `recover`,
+    // and recovery backups are deleted after the commit anyway.
+    for art in session.artifacts()? {
+        let skip = matches!(
+            art.kind,
+            crate::session::ArtifactKind::Derived | crate::session::ArtifactKind::Backup
+        ) || art.name == "raw.bin"
+            || art.name == ".session.lock"
+            || art.name == ".redaction-journal.json"
+            || art.name.starts_with(".redact-")
+            || ["raw.cast", "events.jsonl", "markers.jsonl", "meta.json"]
+                .contains(&art.name.as_str());
+        if skip {
+            continue;
+        }
+        let bytes = match fs::read(&art.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if bytes.starts_with(crate::encryption::MAGIC)
+            || bytes.starts_with(crate::encryption::MAGIC_V2)
+        {
+            continue; // encrypted at rest: no plaintext
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let (masked, counts) = mask_rules(&text, rules);
+        summary.aux_replacements += total_of(&counts);
+        add_by_rule(&mut summary.by_rule, &counts);
+        if masked != text {
+            push(&art.name, masked, false, &art.path);
+        }
     }
 
     // Derived images cannot be proven to match the sanitized source, and
@@ -860,6 +900,22 @@ fn redact_transaction(session: &Session, staged: Vec<Staged>) -> Result<()> {
     Ok(())
 }
 
+/// Remove a staging directory without ever recursing through a symlink.
+fn remove_stage(stage: &std::path::Path) -> Result<()> {
+    match fs::symlink_metadata(stage) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            fs::remove_file(stage)?;
+            Ok(())
+        }
+        Ok(_) => {
+            fs::remove_dir_all(stage)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Roll back (or finish) an interrupted redaction transaction.
 ///
 /// Called by recovery. Returns a description of what happened, or `None`
@@ -926,9 +982,7 @@ pub(crate) fn rollback_redaction(
         // Everything was committed (or already cleaned): finish the cleanup.
         session.invalidate_derived()?;
         session.clear_recovery_backups()?;
-        if stage.exists() {
-            fs::remove_dir_all(&stage)?;
-        }
+        remove_stage(&stage)?;
         fs::remove_file(&journal)?;
         return Ok(Some((
             RecoveryAction::RolledBack,
@@ -957,7 +1011,7 @@ pub(crate) fn rollback_redaction(
             crate::session::write_private_file(&session.dir().join(name), &bytes)?;
         }
     }
-    fs::remove_dir_all(&stage)?;
+    remove_stage(&stage)?;
     fs::remove_file(&journal)?;
     Ok(Some((
         RecoveryAction::RolledBack,

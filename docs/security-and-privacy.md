@@ -55,6 +55,7 @@ permissions and removed on success or failure (stale ones on the next
 open); the tmux capture (`raw.bin`) is removed on a clean stop.
 
 There is no cache directory and no hidden copy elsewhere.
+`SCREENDOC_DATA_ROOT` relocates the whole store (used by tests and CI).
 
 ## Persisted artifacts and plaintext
 

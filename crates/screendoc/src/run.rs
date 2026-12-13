@@ -1294,18 +1294,20 @@ fn redact(
                 "event_replacements": summary.event_replacements,
                 "marker_replacements": summary.marker_replacements,
                 "meta_replacements": summary.meta_replacements,
+                "aux_replacements": summary.aux_replacements,
                 "files_inspected": summary.files_inspected,
                 "by_rule": summary.by_rule,
             })
         );
     } else {
         println!(
-            "{} masked {} cast, {} event, {} marker, {} metadata occurrence(s) in {} ({} file(s) inspected).",
+            "{} masked {} cast, {} event, {} marker, {} metadata, {} auxiliary occurrence(s) in {} ({} file(s) inspected).",
             "✓".green().bold(),
             summary.cast_replacements,
             summary.event_replacements,
             summary.marker_replacements,
             summary.meta_replacements,
+            summary.aux_replacements,
             id.bold(),
             summary.files_inspected.len()
         );

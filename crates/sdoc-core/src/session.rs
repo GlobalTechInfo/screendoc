@@ -8,6 +8,11 @@ use crate::markers::MarkerRecord;
 
 /// The on-disk home of all screendoc data (`~/.screendoc`).
 pub fn data_root() -> PathBuf {
+    // An explicit store location wins (tests, CI, release smoke). It is
+    // local-only, like the default.
+    if let Some(root) = std::env::var_os("SCREENDOC_DATA_ROOT").filter(|v| !v.is_empty()) {
+        return PathBuf::from(root);
+    }
     match dirs::home_dir() {
         Some(h) => h.join(".screendoc"),
         None => PathBuf::from(".screendoc"),

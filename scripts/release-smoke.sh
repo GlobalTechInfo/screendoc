@@ -23,6 +23,10 @@ command -v "$BIN" >/dev/null 2>&1 || { echo "$BIN is not on PATH" >&2; exit 2; }
 
 TMPD="$(mktemp -d)"
 export HOME="$TMPD"
+# The store location is overridable, so isolation works on every platform
+# (on Windows `dirs` ignores HOME).
+export SCREENDOC_DATA_ROOT="$TMPD/store"
+STORE="$SCREENDOC_DATA_ROOT"
 trap 'rm -rf "$TMPD"' EXIT
 
 if [ -n "${PREFIX:-}" ] && printf '%s' "$PREFIX" | grep -q com.termux; then
@@ -47,7 +51,7 @@ check() { # check NAME -- command...
 
 check "doctor" "$BIN" doctor
 check "record (wrapper)" "$BIN" record --size 80x24 bash -lc 'echo smoke; sleep 0.1'
-ID="$(ls "$HOME/.screendoc/sessions" 2>/dev/null | head -n1)"
+ID="$(ls "$STORE/sessions" 2>/dev/null | head -n1)"
 if [ -n "$ID" ]; then
   ok "session created" "$ID"
   check "validate" "$BIN" validate "$ID"
@@ -70,11 +74,11 @@ fi
 
 # Encrypted round-trip.
 if "$BIN" record --size 80x24 --encrypt bash -lc 'echo encrypted; exit 0' >/dev/null 2>&1; then
-  EID="$(ls "$HOME/.screendoc/sessions" | tail -n1)"
+  EID="$(ls "$STORE/sessions" | tail -n1)"
   check "encrypted read" "$BIN" play "$EID" --fast
   check "encrypted validate" "$BIN" validate "$EID"
-  if [ -f "$HOME/.screendoc/sessions/$EID/raw.cast" ]; then
-    if head -c8 "$HOME/.screendoc/sessions/$EID/raw.cast" | grep -q SDOC2ENC; then
+  if [ -f "$STORE/sessions/$EID/raw.cast" ]; then
+    if head -c8 "$STORE/sessions/$EID/raw.cast" | grep -q SDOC2ENC; then
       ok "encrypted at rest" "SDOC2ENC"
     else
       bad "encrypted at rest" "plaintext magic"
@@ -91,7 +95,7 @@ if command -v tmux >/dev/null 2>&1; then
     "$BIN" record --tmux "$TMS:0" >/dev/null 2>&1 &
     REC=$!
     sleep 1
-    ACTIVE="$(cat "$HOME/.screendoc/current" 2>/dev/null || true)"
+    ACTIVE="$(cat "$STORE/current" 2>/dev/null || true)"
     if [ -n "$ACTIVE" ]; then
       # Finalize from outside, then shut the recorder down (its own stop
       # path removes the plaintext capture).
@@ -101,7 +105,7 @@ if command -v tmux >/dev/null 2>&1; then
       for _ in $(seq 1 25); do kill -0 "$REC" 2>/dev/null || break; sleep 0.2; done
       kill -KILL "$REC" 2>/dev/null || true
       wait "$REC" 2>/dev/null || true
-      if [ -f "$HOME/.screendoc/sessions/$ACTIVE/raw.bin" ]; then
+      if [ -f "$STORE/sessions/$ACTIVE/raw.bin" ]; then
         bad "tmux capture cleanup" "raw.bin survived a clean stop"
       else
         ok "tmux capture cleanup" "raw.bin removed"

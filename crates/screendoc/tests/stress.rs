@@ -61,10 +61,17 @@ fn ids() -> std::collections::HashSet<String> {
     Session::list().unwrap().into_iter().map(|m| m.id).collect()
 }
 
-/// The session created since `before` (polling: the recorder may start slowly).
-fn new_since(before: &std::collections::HashSet<String>) -> Meta {
+/// The session created since `before` and since `since_ms`.
+///
+/// Polling (the recorder may start slowly) and time-bounded: a session a
+/// developer created concurrently, before the test started, is never selected.
+fn new_since(before: &std::collections::HashSet<String>, since_ms: u64) -> Meta {
     for _ in 0..50 {
-        if let Some(m) = Session::list().unwrap().into_iter().find(|m| !before.contains(&m.id)) {
+        if let Some(m) = Session::list()
+            .unwrap()
+            .into_iter()
+            .find(|m| !before.contains(&m.id) && m.started_unix_ms >= since_ms)
+        {
             return m;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -79,19 +86,20 @@ fn new_since(before: &std::collections::HashSet<String>) -> Meta {
 fn sigterm_during_recording_finalizes() {
     let _g = lock();
     let before = ids();
+    let since = sdoc_core::session::now_unix_ms();
     let mut child = Command::new(bin())
         .args(["record", "--size", "40x6", "sleep", "30"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let _ = new_since(&before); // the session exists before the signal
+    let _ = new_since(&before, since); // the session exists before the signal
     assert!(
         Command::new("kill").arg("-TERM").arg(child.id().to_string()).status().unwrap().success()
     );
     let st = child.wait().unwrap();
     assert_eq!(st.code(), Some(130), "an interrupted recording exits 130");
-    let m = new_since(&before);
+    let m = new_since(&before, since);
     assert_eq!(m.state(), Lifecycle::Finalized, "a handled signal finalizes");
     let s = Session::open(&m.id).unwrap();
     assert!(s.read_cast_text().is_ok());
@@ -105,16 +113,17 @@ fn sigterm_during_recording_finalizes() {
 fn sigkill_leaves_a_recoverable_session() {
     let _g = lock();
     let before = ids();
+    let since = sdoc_core::session::now_unix_ms();
     let mut child = Command::new(bin())
         .args(["record", "--size", "40x6", "sleep", "30"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let _ = new_since(&before);
+    let _ = new_since(&before, since);
     child.kill().unwrap();
     child.wait().unwrap();
-    let m = new_since(&before);
+    let m = new_since(&before, since);
     assert_eq!(m.state(), Lifecycle::Recording, "a hard kill leaves it recording");
     // It is discoverable without an id (a crashed recording must not hide).
     assert!(m.state().needs_recovery());
@@ -171,9 +180,10 @@ fn concurrent_bookmarks_are_not_lost() {
 fn duplicate_stop_is_safe() {
     let _g = lock();
     let before = ids();
+    let since = sdoc_core::session::now_unix_ms();
     let st = cli(&["record", "--size", "40x6", "echo", "hi"]);
     assert!(st.success());
-    let id = new_since(&before).id;
+    let id = new_since(&before, since).id;
     assert_eq!(code(&["stop", "--session", &id]), 0);
     assert_eq!(code(&["stop", "--session", &id]), 0);
     assert_eq!(code(&["validate", &id]), 0, "the session is still valid");
