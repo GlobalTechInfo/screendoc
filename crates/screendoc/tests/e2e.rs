@@ -1141,6 +1141,32 @@ fn record_captures_git_context() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
+/// `inspect` fails closed: an artifact it cannot inspect (a rendered frame)
+/// is never reported clean, and `--apply` refuses.
+#[test]
+fn inspect_fails_closed_on_uninspectable_artifacts() {
+    let _g = lock();
+    let session = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "hi"]);
+    let id = session.id().to_string();
+    std::fs::create_dir_all(session.frames_dir()).unwrap();
+    std::fs::write(session.frames_dir().join("stale.png"), b"png").unwrap();
+    assert_eq!(
+        run_cli(&["screendoc", "inspect", &id]),
+        3,
+        "an unscannable artifact is never clean"
+    );
+    assert_eq!(
+        run_cli(&["screendoc", "inspect", &id, "--apply", "--yes"]),
+        3,
+        "apply fails closed too"
+    );
+    // After redaction the stale frame is gone and the scan is clean.
+    assert_eq!(run_cli(&["screendoc", "redact", &id, "--secret", "--yes"]), 0);
+    assert!(!session.frames_dir().join("stale.png").exists());
+    assert_eq!(run_cli(&["screendoc", "inspect", &id]), 0);
+    cleanup(&[id]);
+}
+
 /// `diff`: identical sessions exit 0, different ones exit 1, and the JSON
 /// form has the documented shape.
 #[test]

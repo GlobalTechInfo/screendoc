@@ -1583,6 +1583,16 @@ fn inspect(
         }
     };
 
+    // Fail closed: an artifact that could not be inspected means the result
+    // is not clean, whatever the findings say.
+    let complete = report.is_complete();
+    if apply && !complete {
+        eprintln!(
+            "inspect: refusing to redact: some artifacts could not be inspected (see the report); fix or remove them first"
+        );
+        return Ok(3);
+    }
+
     let mut applied = false;
     if apply && !report.findings.is_empty() {
         if !yes {
@@ -1620,9 +1630,20 @@ fn inspect(
         for f in &report.findings {
             println!("  {}:{} {:<10} [{}] {}", f.file, f.line, f.field, f.rule, f.preview);
         }
-        if report.findings.is_empty() {
+        for a in &report.artifacts {
+            if a.status != sdoc_core::inspect::ArtifactStatusKind::Inspected {
+                println!("  {:<28} {:<12} {}", a.file, a.status.to_string(), a.detail);
+            }
+        }
+        if !complete {
+            println!(
+                "{} inspection is incomplete: some artifacts could not be checked.",
+                "⚠".yellow().bold()
+            );
+        }
+        if report.findings.is_empty() && complete {
             println!("{} no findings.", "✓".green().bold());
-        } else {
+        } else if !report.findings.is_empty() {
             println!("{} {} finding(s).", "✗".red().bold(), report.findings.len());
             if !applied {
                 let mut cmd = format!("screendoc inspect {id}");
@@ -1643,7 +1664,14 @@ fn inspect(
             println!("  {}", format!("note: {l}").dimmed());
         }
     }
-    if applied || report.findings.is_empty() { Ok(0) } else { Ok(1) }
+    if applied || (report.findings.is_empty() && complete) {
+        Ok(0)
+    } else if report.findings.is_empty() {
+        // Nothing found, but not everything was inspected: never "clean".
+        Ok(3)
+    } else {
+        Ok(1)
+    }
 }
 
 /// `screendoc recover [id] [--dry-run] [--json]`.

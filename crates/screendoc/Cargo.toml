@@ -32,6 +32,10 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread"] }
 toml = "=1.2.1"
 webbrowser = "=1.2.6"
 
+[target.'cfg(windows)'.dev-dependencies]
+# The security suite asserts the actual Windows ACL state.
+sdoc-winacl = { path = "../sdoc-winacl" }
+
 [dev-dependencies]
 flate2 = "=1.1.11"
 tempfile = "=3.27.0"

@@ -56,6 +56,36 @@ open); the tmux capture (`raw.bin`) is removed on a clean stop.
 
 There is no cache directory and no hidden copy elsewhere.
 
+## Persisted artifacts and plaintext
+
+| artifact | can hold plaintext terminal text? | notes |
+|---|---|---|
+| `meta.json` | metadata only | id, timestamps, mode, size, duration, shell, cwd, tmux target, Git names, title (unencrypted recordings only) |
+| `events.jsonl`, `markers.jsonl`, `raw.cast` | yes, unless `--encrypt` | encrypted record logs with `--encrypt` |
+| `raw.bin` (tmux capture) | **yes, always** | tmux writes it directly; 0600, removed on a clean stop, may survive a crash until `recover`/`rm` |
+| `frames/` | derived images of the terminal | can show any recorded text; deleted by redaction |
+| `.recovery-backup-*` | copies of the files recovery rewrites | may be pre-redaction; deleted by redaction |
+| `.redaction-journal.json`, `.redact-*` | digests and staged copies | 0600/0700, removed after commit or recovery |
+| `.session.lock` | no content | temporary |
+| `hook.rc`, `hook.cmd`, `encrypted` | no terminal content | scripts / empty marker |
+
+## What inspect scans
+
+`inspect` reads every artifact above that holds text: the primary content
+files (field-aware), a leftover `raw.bin`, recovery backups, scratch files
+and the hook scripts. It does **not**:
+- scan `frames/` images (it reports them `unsupported`; text rules cannot
+  prove an image safe - redaction deletes them);
+- decrypt anything beyond what the session key already decrypts (files it
+  cannot read are reported `failed`, never silently skipped);
+- decode base64 or compressed payloads before matching;
+- match a secret that spans several lines or is split across output
+  chunks or ANSI sequences.
+
+A clean result (`0`) means every artifact was inspected and no configured
+rule matched. It is not proof that no secret is present: the detectors are
+regex-based and cover known shapes only.
+
 ## Encryption at rest
 
 `--encrypt` (or `encrypt = true`) stores `events.jsonl`, `markers.jsonl`
@@ -76,6 +106,12 @@ still readable but carry no completion proof).
 - **Losing the key loses the data.** There is no escrow or recovery.
   Back up `~/.screendoc/key` together with your sessions (and keep the
   backup somewhere safe).
+- On Windows, sensitive files and directories get an explicit *protected*
+  DACL that grants the current user only (no inherited entries); key reads
+  verify it and refuse an unsafe ACL. Limitation: administrators and SYSTEM
+  can always take ownership, so an ACL is weaker than a Unix `0600` file
+  against a privileged attacker - it protects against other users and
+  broad inherited ACLs.
 - The key file must be a regular file with owner-only permissions:
   symlinked or group/other-readable key files are rejected, and the data
   root is refused if it is a symlink. `screendoc doctor` reports unsafe
@@ -94,17 +130,28 @@ re-encrypted.
 - **It is best-effort.** A secret split across output chunks or ANSI
   sequences, or one that matches no rule, is missed. Redaction is not a
   guarantee of anonymity.
-- Redaction is irreversible for the stored copies it rewrites; rendered
-  artifacts created *before* redaction are not rewritten (delete and
-  re-render).
+- Redaction is irreversible for the stored copies it rewrites. It also
+  deletes derived `frames/` (they cannot be proven to match the sanitized
+  source - re-render if needed) and recovery backups, and masks a leftover
+  `raw.bin`. Artifacts exported *before* redaction are not rewritten
+  (delete and re-export).
+- Redaction is a journaled multi-file transaction: a crash leaves either
+  the complete pre-redaction or the complete post-redaction state, and
+  `screendoc recover` resolves an interrupted one (see
+  [user-guide.md](user-guide.md#interrupted-sessions-and-recovery)).
 
 ## Safe Share preflight
 
 `screendoc inspect <id>` scans without modifying anything and reports
 detector, file, field and line with a masked preview. Exit codes: `0`
-clean, `1` findings, `2` error. A clean result is **not** a guarantee that
-the recording is safe to share: the detectors are regex-based and cover
-only known shapes. Review the recording (`screendoc play <id>`) as well.
+clean (every artifact inspected), `1` findings, `2` error, `3` incomplete
+(an artifact could not be inspected - never reported as clean). The scan
+covers the whole session inventory, including a leftover tmux capture,
+recovery backups and scratch files; rendered `frames/` images are reported
+as unsupported because text scanning cannot prove them safe (redaction
+deletes them). A clean result is **not** a guarantee that the recording is
+safe to share: the detectors are regex-based and cover only known shapes.
+Review the recording (`screendoc play <id>`) as well.
 
 ## Sharing artifacts
 

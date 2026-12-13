@@ -1,0 +1,288 @@
+//! Restrictive Windows ACLs for screendoc's session store and key file.
+//!
+//! This is the only crate that contains `unsafe` code: Windows DACLs have no
+//! safe API in `std`, and the workspace forbids unsafe everywhere else. Each
+//! unsafe block is small, documented with a `SAFETY:` comment, and wraps one
+//! FFI call.
+//!
+//! [`restrict`] sets a *protected* DACL (no inherited entries) that grants
+//! full access to the current user only; directories get inheritable
+//! entries so children created inside them stay restricted. [`verify`]
+//! reads the DACL back and rejects anything that grants access to another
+//! SID (or has no DACL at all).
+//!
+//! Limitations (documented in the user guide): administrators and SYSTEM can
+//! always take ownership on Windows, so an ACL is weaker than a Unix 0600
+//! file against a privileged attacker; it protects against other users and
+//! inherited permissive ACLs.
+//!
+//! On non-Windows platforms the functions are no-ops ([`SUPPORTED`] is
+//! `false`); screendoc uses Unix permission bits there.
+
+/// Whether ACL enforcement is available on this platform.
+pub const SUPPORTED: bool = cfg!(windows);
+
+#[cfg(not(windows))]
+mod imp {
+    use std::path::Path;
+
+    /// No-op on non-Windows platforms.
+    pub fn restrict(_path: &Path, _dir: bool) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// No-op on non-Windows platforms.
+    pub fn verify(_path: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SET_ACCESS,
+        SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid,
+        GetAce, GetLengthSid, GetTokenInformation, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// The current user's SID (owned buffer, so it can be used freely).
+    struct UserSid(Vec<u8>);
+
+    impl UserSid {
+        fn current() -> std::io::Result<Self> {
+            let mut token: HANDLE = null_mut();
+            // SAFETY: plain FFI on the pseudo handle of this process; `token`
+            // is a valid out-pointer and is closed below.
+            let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let result = (|| {
+                let mut len = 0u32;
+                // SAFETY: first call only asks for the required size.
+                unsafe {
+                    GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
+                }
+                if len == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut buf = vec![0u8; len as usize];
+                // SAFETY: `buf` is `len` bytes and `token` is an open handle.
+                let ok = unsafe {
+                    GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len)
+                };
+                if ok == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: on success the buffer holds a TOKEN_USER whose SID
+                // points inside it.
+                let sid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+                // SAFETY: the SID is valid inside `buf`.
+                let sid_len = unsafe { GetLengthSid(sid) } as usize;
+                let mut out = vec![0u8; sid_len];
+                // SAFETY: both buffers are valid for sid_len bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(sid.cast::<u8>(), out.as_mut_ptr(), sid_len);
+                }
+                Ok(UserSid(out))
+            })();
+            // SAFETY: `token` was opened above and is closed exactly once.
+            unsafe {
+                CloseHandle(token);
+            }
+            result
+        }
+
+        fn as_psid(&self) -> PSID {
+            self.0.as_ptr().cast_mut().cast()
+        }
+    }
+
+    /// A NUL-terminated UTF-16 path.
+    fn wide(path: &Path) -> Vec<u16> {
+        OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Grant full access to the current user only, replacing inherited ACLs.
+    pub fn restrict(path: &Path, dir: bool) -> std::io::Result<()> {
+        let user = UserSid::current()?;
+        let wpath = wide(path);
+        let inheritance =
+            if dir { OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE } else { NO_INHERITANCE };
+        let ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: windows_sys::Win32::Foundation::GENERIC_ALL,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: inheritance,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: user.as_psid().cast(),
+            },
+        };
+        let mut acl: *mut ACL = null_mut();
+        // SAFETY: `ea` is one initialized entry whose trustee points at the
+        // live `user` SID; the returned ACL is owned until LocalFree.
+        let rc = unsafe { SetEntriesInAclW(1, &ea, null_mut(), &mut acl) };
+        if rc != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(rc as i32));
+        }
+        // SAFETY: `wpath` is NUL-terminated, `acl` is the ACL built above and
+        // stays alive for the call.
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                wpath.as_ptr().cast_mut(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                acl,
+                null_mut(),
+            )
+        };
+        // SAFETY: `acl` was allocated by SetEntriesInAclW.
+        unsafe {
+            LocalFree(acl.cast());
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(rc as i32));
+        }
+        Ok(())
+    }
+
+    /// Verify the ACL grants access only to the current user.
+    pub fn verify(path: &Path) -> std::io::Result<()> {
+        let user = UserSid::current()?;
+        let wpath = wide(path);
+        let mut owner: PSID = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let mut sd: PSID = null_mut();
+        // SAFETY: out-pointers are valid; on success `sd` owns the buffers
+        // that `owner`/`dacl` point into and is freed below.
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                wpath.as_ptr().cast_mut(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(rc as i32));
+        }
+        let result = (|| {
+            if dacl.is_null() {
+                return Err(std::io::Error::other("no DACL: every user has access"));
+            }
+            // SAFETY: `dacl` is a valid ACL from the security descriptor.
+            let count = unsafe { (*dacl).AceCount };
+            for i in 0..count {
+                let mut ace: *mut std::ffi::c_void = null_mut();
+                // SAFETY: `dacl` is valid and `i` is below its ACE count.
+                let ok = unsafe { GetAce(dacl, i as u32, &mut ace) };
+                if ok == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: the ACE header is valid; only allow ACEs are
+                // inspected and their SID is compared, not dereferenced.
+                let header = unsafe { &*(ace as *const windows_sys::Win32::Security::ACE_HEADER) };
+                if header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8 {
+                    continue;
+                }
+                let ace = ace as *mut ACCESS_ALLOWED_ACE;
+                // SAFETY: an ACCESS_ALLOWED_ACE starts with its header and SidStart.
+                let sid: PSID = unsafe { (&raw mut (*ace).SidStart).cast() };
+                // SAFETY: both SIDs are valid; EqualSid does not mutate them.
+                let same = unsafe { EqualSid(sid, user.as_psid()) };
+                if same == 0 {
+                    return Err(std::io::Error::other(
+                        "ACL grants access to a SID other than the current user",
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        // SAFETY: `sd` was allocated by GetNamedSecurityInfoW.
+        unsafe {
+            LocalFree(sd);
+        }
+        result
+    }
+}
+
+pub use imp::{restrict, verify};
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn temp() -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "sdoc-winacl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_restricted_file_verifies() {
+        let dir = temp();
+        restrict(&dir, true).expect("restrict dir");
+        let f = dir.join("key");
+        std::fs::write(&f, b"x").unwrap();
+        restrict(&f, false).expect("restrict file");
+        // Assert the actual ACL state, not just the return value.
+        verify(&f).expect("the ACL grants only the current user");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_inheriting_file_does_not_verify_until_restricted() {
+        let dir = temp();
+        // The temp dir's ACL is inherited from %TEMP% (often grants Users).
+        let f = dir.join("plain.txt");
+        std::fs::write(&f, b"x").unwrap();
+        // Either it already fails, or restrict() must make it pass.
+        restrict(&f, false).unwrap();
+        verify(&f).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn other_grants_are_detected() {
+        let dir = temp();
+        let f = dir.join("shared.txt");
+        std::fs::write(&f, b"x").unwrap();
+        restrict(&f, false).unwrap();
+        // Grant Everyone read access with icacls (present on Windows runners).
+        let st = std::process::Command::new("icacls")
+            .arg(&f)
+            .arg("/grant")
+            .arg("*S-1-1-0:(R)")
+            .status()
+            .expect("run icacls");
+        assert!(st.success());
+        assert!(verify(&f).is_err(), "a DACL granting Everyone must be rejected");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

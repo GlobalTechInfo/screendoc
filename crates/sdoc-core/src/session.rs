@@ -34,6 +34,8 @@ pub fn ensure_data_root() -> Result<()> {
     }
     create_dir_private(&root)?;
     audit_data_root(&root)?;
+    #[cfg(not(unix))]
+    sdoc_winacl::restrict(&root, true)?;
     #[cfg(unix)]
     {
         // An existing root may predate the private-storage policy (or have
@@ -46,7 +48,7 @@ pub fn ensure_data_root() -> Result<()> {
 
 /// Create `dir` and any missing ancestors, each owner-only (0700) at
 /// creation time on Unix, so no directory is ever group/other-accessible.
-fn create_dir_private(dir: &Path) -> Result<()> {
+pub(crate) fn create_dir_private(dir: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -190,6 +192,34 @@ pub fn new_session_id() -> String {
     format!("{ms}-{pid}-{n}", ms = now_unix_ms(), pid = std::process::id(), n = n)
 }
 
+/// What an artifact is, for the canonical inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactKind {
+    /// Session metadata (plaintext by design).
+    Metadata,
+    /// Recorded terminal content: cast, events, markers, raw capture.
+    Content,
+    /// Derived artifacts (rendered images) that may go stale.
+    Derived,
+    /// Recovery backups (possibly pre-redaction copies).
+    Backup,
+    /// Temporary files: lock, atomic-write scratch.
+    Temporary,
+    /// Anything else: sidecars and hook scripts.
+    Other,
+}
+
+/// One persisted file of a session (see [`Session::artifacts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    /// Path relative to the session directory (or `frames/<file>`).
+    pub name: String,
+    /// Absolute path.
+    pub path: PathBuf,
+    /// What it is.
+    pub kind: ArtifactKind,
+}
+
 /// A session and its on-disk layout.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -278,7 +308,7 @@ impl Session {
     }
 
     /// The encryption key for this session (only valid when encrypted).
-    fn key(&self) -> Result<crate::encryption::SessionKey> {
+    pub(crate) fn key(&self) -> Result<crate::encryption::SessionKey> {
         if !self.encrypted {
             return Err(CoreError::Other("session is not encrypted".to_string()));
         }
@@ -359,6 +389,11 @@ impl Session {
     /// Path to the asciinema byte stream.
     pub fn cast_path(&self) -> PathBuf {
         self.dir.join("raw.cast")
+    }
+
+    /// Path of the tmux pane capture (`raw.bin`), plaintext by nature.
+    pub fn raw_capture_path(&self) -> PathBuf {
+        self.dir.join("raw.bin")
     }
 
     /// Directory for rendered frame images.
@@ -582,6 +617,19 @@ impl Session {
             report.lifecycle_after = before;
             return Ok(report);
         }
+        // An interrupted redaction transaction is resolved first: roll it
+        // back (or finish its cleanup) before the content is judged.
+        if let Some((detail, _)) = crate::redact::rollback_redaction(self, dry_run)? {
+            report.files.push(FileRecovery {
+                file: ".redaction-journal.json".into(),
+                action: if dry_run {
+                    RecoveryAction::WouldChange
+                } else {
+                    RecoveryAction::RolledBack
+                },
+                detail,
+            });
+        }
         let (cast, events, markers) = if dry_run {
             (
                 self.recover_log_file(&self.cast_path(), "raw.cast", true, &mut report)?,
@@ -769,6 +817,98 @@ impl Session {
             detail: format!("{reason}; kept {} verified byte(s)", plain.len()),
         });
         Ok(true)
+    }
+
+    /// The canonical artifact inventory of this session.
+    ///
+    /// One list of every persisted file (and derived directory entry), used
+    /// by both inspection/Safe Share and redaction so they cannot silently
+    /// disagree about what a session contains. Temporary and recovery files
+    /// are included.
+    pub fn artifacts(&self) -> Result<Vec<Artifact>> {
+        let mut out = Vec::new();
+        for (name, kind, required) in [
+            ("meta.json", ArtifactKind::Metadata, true),
+            ("events.jsonl", ArtifactKind::Content, true),
+            ("markers.jsonl", ArtifactKind::Content, true),
+            ("raw.cast", ArtifactKind::Content, true),
+            // tmux's live capture: plaintext, may outlive an interrupted run.
+            ("raw.bin", ArtifactKind::Content, false),
+            (crate::encryption::ENCRYPTED_SIDECAR, ArtifactKind::Other, false),
+            ("hook.rc", ArtifactKind::Other, false),
+            ("hook.cmd", ArtifactKind::Other, false),
+            (".session.lock", ArtifactKind::Temporary, false),
+        ] {
+            let path = self.dir.join(name);
+            if required || path.exists() {
+                out.push(Artifact { name: name.into(), path, kind });
+            }
+        }
+        // Derived frames: any file under frames/.
+        if let Ok(entries) = fs::read_dir(self.frames_dir()) {
+            for e in entries.flatten() {
+                out.push(Artifact {
+                    name: format!("frames/{}", e.file_name().to_string_lossy()),
+                    path: e.path(),
+                    kind: ArtifactKind::Derived,
+                });
+            }
+        }
+        // Dynamic entries: recovery backups and atomic-write scratch files.
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let kind = if name.starts_with(".recovery-backup-") {
+                    if e.path().is_dir() {
+                        for f in fs::read_dir(e.path())?.flatten() {
+                            out.push(Artifact {
+                                name: format!("{name}/{}", f.file_name().to_string_lossy()),
+                                path: f.path(),
+                                kind: ArtifactKind::Backup,
+                            });
+                        }
+                        continue;
+                    }
+                    ArtifactKind::Backup
+                } else if name.contains(".tmp-") || name.contains(".rewrite-") {
+                    ArtifactKind::Temporary
+                } else {
+                    continue;
+                };
+                out.push(Artifact { name, path: e.path(), kind });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Remove derived artifacts (`frames/`): they cannot be proven to match
+    /// the sanitized source after redaction. Returns the number removed.
+    pub fn invalidate_derived(&self) -> Result<usize> {
+        let mut n = 0;
+        if let Ok(entries) = fs::read_dir(self.frames_dir()) {
+            for e in entries.flatten() {
+                if fs::remove_file(e.path()).is_ok() {
+                    n += 1;
+                }
+            }
+        }
+        let _ = fs::remove_dir(self.frames_dir());
+        Ok(n)
+    }
+
+    /// Rewrite an auxiliary text artifact (e.g. the tmux `raw.bin` capture)
+    /// owner-only and atomically. `name` must be one plain component.
+    pub fn write_aux_text(&self, name: &str, text: &str) -> Result<()> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+        {
+            return Err(CoreError::Other(format!("invalid artifact name `{name}`")));
+        }
+        write_private_file(&self.dir.join(name), text.as_bytes())
     }
 
     /// Remove recovery backup directories (`.recovery-backup-*`) from the
@@ -1083,6 +1223,8 @@ pub enum RecoveryAction {
     Corrupt,
     /// The file does not exist.
     Missing,
+    /// An interrupted redaction transaction was rolled back (or finished).
+    RolledBack,
 }
 
 impl std::fmt::Display for RecoveryAction {
@@ -1094,6 +1236,7 @@ impl std::fmt::Display for RecoveryAction {
             Self::WouldChange => "would update",
             Self::Corrupt => "corrupt",
             Self::Missing => "missing",
+            Self::RolledBack => "rolled back",
         };
         f.write_str(name)
     }
@@ -1185,6 +1328,8 @@ fn restrict_dir(dir: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn restrict_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir.join("frames"))?;
+    sdoc_winacl::restrict(dir, true)?;
+    sdoc_winacl::restrict(&dir.join("frames"), true)?;
     Ok(())
 }
 
@@ -1202,6 +1347,8 @@ fn create_private_file(path: PathBuf) -> Result<()> {
 #[cfg(not(unix))]
 fn create_private_file(path: PathBuf) -> Result<()> {
     fs::File::create(&path)?;
+    // Windows: an explicit user-only ACL (inherited ACLs are often broad).
+    sdoc_winacl::restrict(&path, false)?;
     Ok(())
 }
 
@@ -1209,7 +1356,7 @@ fn create_private_file(path: PathBuf) -> Result<()> {
 ///
 /// The first line is the asciinema header (a JSON object); later lines are
 /// `[time, type, data]` arrays.
-fn cast_line_problem(line: &str) -> Option<String> {
+pub(crate) fn cast_line_problem(line: &str) -> Option<String> {
     let v: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => return Some(e.to_string()),
@@ -1236,7 +1383,7 @@ fn cast_line_problem(line: &str) -> Option<String> {
 /// append is a read-modify-write (sequence numbers), so writers must not
 /// interleave. The lock is a file created with `create_new` (atomic);
 /// a crashed holder is detected by age and removed. Readers never take it.
-fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
     /// Releases the lock only if it is still ours (a stale reclaim by
     /// another process must not make us delete their lock).
     struct Guard {
@@ -1306,7 +1453,7 @@ fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> 
 /// file, never a half-written one, and a crash cannot leave the session
 /// without metadata. `rename` replaces a planted symlink instead of
 /// following it.
-fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::AtomicU64;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1326,6 +1473,8 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
         #[cfg(not(unix))]
         let file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp);
         let mut file = file?;
+        #[cfg(not(unix))]
+        sdoc_winacl::restrict(&tmp, false)?;
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);

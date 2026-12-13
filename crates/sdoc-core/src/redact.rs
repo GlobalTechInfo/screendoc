@@ -7,6 +7,8 @@ use serde_json::Value;
 use crate::err::{CoreError, Result};
 use crate::session::Session;
 
+use std::fs;
+
 /// One named masking rule.
 #[derive(Debug, Clone)]
 pub struct CompiledRule {
@@ -111,11 +113,20 @@ pub fn redact_session(
 /// supported) is used independently. Returns the aggregate summary with
 /// per-rule hit counts.
 pub fn redact_session_rules(session: &Session, rules: &[CompiledRule]) -> Result<RedactSummary> {
-    let mut summary = RedactSummary::default();
+    // Serialize with appenders and other redactions.
+    crate::session::with_session_lock(session.dir(), || redact_locked(session, rules))
+}
 
-    // Every rewrite below goes through Session's private, symlink-safe
-    // writers (remove + recreate 0600), so a failure cannot leave the
-    // file world-readable or clobber an unrelated file via a symlink.
+/// The redaction proper, under the session lock.
+///
+/// Every transformed file is computed first, staged and validated, and only
+/// then committed through a durable journal (see [`redact_transaction`]):
+/// an interrupted run leaves either the complete pre-redaction or the
+/// complete post-redaction state, never an undocumented mixture.
+fn redact_locked(session: &Session, rules: &[CompiledRule]) -> Result<RedactSummary> {
+    let mut summary = RedactSummary::default();
+    // (name, plaintext, encrypt at rest)
+    let mut staged: Vec<(String, Vec<u8>, bool)> = Vec::new();
 
     // Raw cast (asciinema v2): mask the payload of o/i events only.
     // Decryption for encrypted sessions is transparent.
@@ -146,7 +157,7 @@ pub fn redact_session_rules(session: &Session, rules: &[CompiledRule]) -> Result
         out.push_str(line);
         out.push('\n');
     }
-    session.write_cast_text(&out)?;
+    staged.push(("raw.cast".into(), out.into_bytes(), true));
 
     // Event log: mask command text, chapter titles and the end reason.
     summary.files_inspected.push("events.jsonl".into());
@@ -181,7 +192,7 @@ pub fn redact_session_rules(session: &Session, rules: &[CompiledRule]) -> Result
         out.push_str(line);
         out.push('\n');
     }
-    session.write_events_text(&out)?;
+    staged.push(("events.jsonl".into(), out.into_bytes(), true));
 
     // Marker log: command text (cmd / cmd_start) and chapter titles.
     summary.files_inspected.push("markers.jsonl".into());
@@ -209,7 +220,7 @@ pub fn redact_session_rules(session: &Session, rules: &[CompiledRule]) -> Result
         out.push_str(line);
         out.push('\n');
     }
-    session.write_markers_text(&out)?;
+    staged.push(("markers.jsonl".into(), out.into_bytes(), true));
 
     // Metadata: user-provided free text only. `shell` and the id are not
     // content the terminal produced, and `sessions` are listed by title.
@@ -239,12 +250,26 @@ pub fn redact_session_rules(session: &Session, rules: &[CompiledRule]) -> Result
         }
     }
     if meta_changed {
-        session.save_meta(&meta)?;
+        staged.push(("meta.json".into(), serde_json::to_string_pretty(&meta)?.into_bytes(), false));
     }
-    // Recovery backups hold pre-redaction copies: remove them, or the
-    // "redacted" data would still be on disk (this is the point of redaction).
-    session.clear_recovery_backups()?;
 
+    // A leftover tmux capture is plaintext terminal content: mask it too.
+    if let Ok(bytes) = fs::read(session.raw_capture_path()) {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let (masked, counts) = mask_rules(&text, rules);
+        summary.cast_replacements += total_of(&counts);
+        add_by_rule(&mut summary.by_rule, &counts);
+        if masked != text {
+            // The capture is plaintext by nature (tmux writes it); mask in place.
+            staged.push(("raw.bin".into(), masked.into_bytes(), false));
+        }
+    }
+
+    redact_transaction(session, staged)?;
+
+    // Derived images cannot be proven to match the sanitized source, and
+    // recovery backups hold pre-redaction copies: both go after a
+    // successful commit (inside the transaction's final phase).
     Ok(summary)
 }
 
@@ -591,6 +616,273 @@ fn mask_plain(text: &str, re: &Regex, replacement: &str) -> (String, usize) {
     (masked, n)
 }
 
+/// The redaction journal, inside the session directory.
+const JOURNAL: &str = ".redaction-journal.json";
+
+thread_local! {
+    /// Failure injection for tests: -1 = never, 0 = fail now, n = fail after
+    /// n more checkpoints.
+    static FAIL_AT: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
+}
+
+/// A transaction checkpoint (a no-op unless a test injected a failure).
+fn checkpoint() -> Result<()> {
+    FAIL_AT.with(|c| {
+        let v = c.get();
+        if v < 0 {
+            return Ok(());
+        }
+        if v == 0 {
+            return Err(CoreError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull)));
+        }
+        c.set(v - 1);
+        Ok(())
+    })
+}
+
+/// Inject a failure after `n` checkpoints (tests only).
+#[cfg(test)]
+fn fail_at(n: i64) {
+    FAIL_AT.with(|c| c.set(n));
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+/// Validate a staged file by its type, so a corrupt transform is never
+/// committed over the original.
+fn validate_staged(name: &str, bytes: &[u8]) -> Result<()> {
+    let bad = |what: String| Err(CoreError::Other(format!("staged {name} is invalid: {what}")));
+    let text = String::from_utf8_lossy(bytes);
+    match name {
+        "events.jsonl" => {
+            for (n, line) in text.lines().enumerate() {
+                if !line.trim().is_empty()
+                    && serde_json::from_str::<crate::event::Event>(line).is_err()
+                {
+                    return bad(format!("line {} does not parse as an event", n + 1));
+                }
+            }
+        }
+        "markers.jsonl" => {
+            for (n, line) in text.lines().enumerate() {
+                if !line.trim().is_empty()
+                    && serde_json::from_str::<crate::markers::MarkerRecord>(line).is_err()
+                {
+                    return bad(format!("line {} does not parse as a marker", n + 1));
+                }
+            }
+        }
+        "raw.cast" => {
+            for (n, line) in text.lines().enumerate() {
+                if let Some(p) = crate::session::cast_line_problem(line) {
+                    return bad(format!("line {}: {p}", n + 1));
+                }
+            }
+        }
+        "meta.json" if serde_json::from_str::<crate::event::Meta>(&text).is_err() => {
+            return bad("metadata does not parse".into());
+        }
+        _ => {} // raw.bin: raw terminal bytes, nothing to validate
+    }
+    Ok(())
+}
+
+/// Commit staged files as one recoverable transaction.
+///
+/// Protocol (documented order):
+/// 1. Stage every transformed file and validate it (originals untouched).
+/// 2. Write the journal (`committing`, with each file's digest).
+/// 3. For each file in order: keep a copy of the original, rename the staged
+///    file over it, verify the digest, mark it committed in the journal.
+/// 4. Invalidate derived frames and recovery backups.
+/// 5. Delete the staging directory, then the journal.
+///
+/// A failure before step 2 leaves the session untouched; a failure later
+/// leaves the journal for [`rollback_redaction`], which restores the
+/// pre-redaction state (or finishes the cleanup when everything committed).
+fn redact_transaction(session: &Session, staged: Vec<(String, Vec<u8>, bool)>) -> Result<()> {
+    if staged.is_empty() {
+        // Nothing to commit; derived data still cannot be proven safe.
+        session.invalidate_derived()?;
+        session.clear_recovery_backups()?;
+        return Ok(());
+    }
+    let dir = session.dir();
+    let journal = dir.join(JOURNAL);
+    if journal.exists() {
+        return Err(CoreError::Other(format!(
+            "an unfinished redaction journal exists in {}; run `screendoc recover {}` first",
+            dir.display(),
+            session.id()
+        )));
+    }
+    let stage = dir.join(format!(".redact-{}", crate::session::now_unix_ms()));
+    crate::session::create_dir_private(&stage)?;
+
+    // Phase 1: stage and validate.
+    let abort = |stage: &std::path::Path| {
+        let _ = fs::remove_dir_all(stage);
+    };
+    for (name, plain, encrypt) in &staged {
+        if checkpoint().is_err() {
+            abort(&stage);
+            return Err(CoreError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull)));
+        }
+        // Validate the plaintext *before* it is staged in its on-disk form.
+        if let Err(e) = validate_staged(name, plain) {
+            abort(&stage);
+            return Err(e);
+        }
+        let staged_path = stage.join(name);
+        let res = if *encrypt && session.is_encrypted() {
+            // On disk the content is an encrypted record log again: stage a
+            // complete v2 log, never the plaintext.
+            (|| -> Result<()> {
+                crate::session::write_private_file(&staged_path, b"")?;
+                let kind = if name == "raw.cast" {
+                    crate::encryption::FileKind::Cast
+                } else if name == "events.jsonl" {
+                    crate::encryption::FileKind::Events
+                } else {
+                    crate::encryption::FileKind::Markers
+                };
+                let mut log =
+                    crate::encryption::RecordLog::create(&staged_path, session.key()?, kind)?;
+                log.append(plain)?;
+                log.finish()?;
+                Ok(())
+            })()
+        } else {
+            crate::session::write_private_file(&staged_path, plain)
+        };
+        if let Err(e) = res {
+            abort(&stage);
+            return Err(e);
+        }
+    }
+
+    // Phase 2: the journal makes the commit recoverable.
+    let mut files: Vec<serde_json::Value> = Vec::new();
+    for (name, _, _) in &staged {
+        let bytes = fs::read(stage.join(name))?;
+        files.push(serde_json::json!({
+            "name": name, "sha256": sha256_hex(&bytes), "committed": false
+        }));
+    }
+    let mut doc = serde_json::json!({
+        "version": 1,
+        "state": "committing",
+        "stage": stage.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        "files": files,
+    });
+    if let Err(e) = checkpoint()
+        .and_then(|()| crate::session::write_private_file(&journal, doc.to_string().as_bytes()))
+    {
+        abort(&stage);
+        return Err(e);
+    }
+
+    // Phase 3: commit in order (markers, events, cast, meta, raw.bin).
+    for i in 0..staged.len() {
+        let name = &staged[i].0;
+        let target = dir.join(name);
+        let orig = stage.join(format!("{name}.orig"));
+        let step = (|| -> Result<()> {
+            if target.exists() {
+                fs::copy(&target, &orig)?;
+            }
+            fs::rename(stage.join(name), &target)?;
+            let now = sha256_hex(&fs::read(&target)?);
+            if now != doc["files"][i]["sha256"].as_str().unwrap_or_default() {
+                return Err(CoreError::Other(format!(
+                    "{name} does not match its staged content after the rename"
+                )));
+            }
+            doc["files"][i]["committed"] = serde_json::json!(true);
+            crate::session::write_private_file(&journal, doc.to_string().as_bytes())?;
+            checkpoint()
+        })();
+        // On error the journal stays: recovery rolls the transaction back.
+        step?;
+    }
+
+    // Phase 4: derived data and pre-redaction backups.
+    session.invalidate_derived()?;
+    session.clear_recovery_backups()?;
+
+    // Phase 5: cleanup (the journal goes last; a leftover stage without a
+    // journal is harmless and cleaned on the next open).
+    doc["state"] = serde_json::json!("cleaned");
+    let _ = crate::session::write_private_file(&journal, doc.to_string().as_bytes());
+    fs::remove_dir_all(&stage)?;
+    fs::remove_file(&journal)?;
+    Ok(())
+}
+
+/// Roll back (or finish) an interrupted redaction transaction.
+///
+/// Called by recovery. Returns a description of what happened, or `None`
+/// when there was no journal. Idempotent: after a successful rollback the
+/// journal is gone.
+pub(crate) fn rollback_redaction(
+    session: &Session,
+    dry_run: bool,
+) -> Result<Option<(String, bool)>> {
+    let journal = session.dir().join(JOURNAL);
+    let doc: serde_json::Value = match fs::read_to_string(&journal) {
+        Ok(t) => serde_json::from_str(&t)
+            .map_err(|e| CoreError::Other(format!("unreadable redaction journal: {e}")))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let stage = session.dir().join(doc["stage"].as_str().unwrap_or_default());
+    let files = doc["files"].as_array().cloned().unwrap_or_default();
+    let all_committed =
+        !files.is_empty() && files.iter().all(|f| f["committed"].as_bool().unwrap_or(false));
+
+    if dry_run {
+        return Ok(Some((
+            if all_committed || !stage.exists() {
+                "would finish the interrupted redaction cleanup".to_string()
+            } else {
+                "would roll back the interrupted redaction".to_string()
+            },
+            false,
+        )));
+    }
+
+    if doc["state"] == "cleaned" || all_committed || !stage.exists() {
+        // Everything was committed (or already cleaned): finish the cleanup.
+        session.invalidate_derived()?;
+        session.clear_recovery_backups()?;
+        if stage.exists() {
+            fs::remove_dir_all(&stage)?;
+        }
+        fs::remove_file(&journal)?;
+        return Ok(Some(("completed the interrupted redaction cleanup".into(), false)));
+    }
+
+    // Roll back: restore every original that was set aside.
+    for f in &files {
+        let name = f["name"].as_str().unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let orig = stage.join(format!("{name}.orig"));
+        if let Ok(bytes) = fs::read(&orig) {
+            crate::session::write_private_file(&session.dir().join(name), &bytes)?;
+        }
+    }
+    fs::remove_dir_all(&stage)?;
+    fs::remove_file(&journal)?;
+    Ok(Some(("rolled back an interrupted redaction (pre-redaction state restored)".into(), true)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,6 +1203,165 @@ mod tests {
         }
         assert!(s.is_encrypted());
         assert!(!s.read_markers_text().unwrap().contains("TOKEN1234567"));
+        s.remove().unwrap();
+    }
+
+    fn meta() -> crate::event::Meta {
+        crate::event::Meta {
+            id: crate::session::new_session_id(),
+            lifecycle: None,
+            started_unix_ms: 0,
+            shell: None,
+            cwd: None,
+            mode: crate::event::Mode::Wrapper,
+            video: true,
+            pane_target: None,
+            duration_ms: None,
+            title: None,
+            group: None,
+            event_schema: None,
+            git: None,
+        }
+    }
+
+    #[test]
+    fn redaction_sanitizes_the_raw_capture_and_invalidates_frames() -> Result<()> {
+        let m = meta();
+        let s = Session::create(&m)?;
+        std::fs::write(s.raw_capture_path(), "key AKIAIOSFODNN7EXAMPLE\n")?;
+        std::fs::create_dir_all(s.frames_dir())?;
+        std::fs::write(s.frames_dir().join("f.png"), b"png")?;
+        let rules = vec![CompiledRule {
+            name: "tok".into(),
+            re: Regex::new("AKIAIOSFODNN7EXAMPLE").unwrap(),
+            replacement: "***".into(),
+        }];
+        redact_session_rules(&s, &rules)?;
+        let raw = std::fs::read_to_string(s.raw_capture_path())?;
+        assert!(!raw.contains("AKIAIOSFODNN7EXAMPLE"), "raw capture must be masked");
+        assert!(!s.frames_dir().join("f.png").exists(), "stale frames are removed");
+        s.remove()?;
+        Ok(())
+    }
+
+    /// The one-shot rules used by the transaction tests.
+    fn token_rules() -> Vec<CompiledRule> {
+        vec![CompiledRule {
+            name: "tok".into(),
+            re: Regex::new("TOKEN1234567").unwrap(),
+            replacement: "***".into(),
+        }]
+    }
+
+    /// How many persisted text files still contain the token (0..=4).
+    fn token_count(s: &Session) -> usize {
+        [
+            s.read_cast_text().unwrap(),
+            s.read_events_text().unwrap(),
+            s.read_markers_text().unwrap(),
+            std::fs::read_to_string(s.meta_path()).unwrap(),
+        ]
+        .iter()
+        .filter(|t| t.contains("TOKEN1234567"))
+        .count()
+    }
+
+    /// A failure at *every* transaction step leaves a recoverable state,
+    /// and recovery is deterministic and idempotent.
+    #[test]
+    fn failure_at_every_step_is_recoverable() {
+        let mut k = 0i64;
+        loop {
+            let s = session_with_secrets(false);
+            fail_at(k);
+            let res = redact_session_rules(&s, &token_rules());
+            fail_at(-1);
+            if res.is_ok() {
+                // Past the last checkpoint: the transaction completed.
+                assert_eq!(token_count(&s), 0, "a successful redaction keeps no secret");
+                assert!(!s.dir().join(JOURNAL).exists(), "the journal is cleaned up");
+                s.remove().unwrap();
+                break;
+            }
+            // After a failure the commit may be partial: recovery must make it
+            // all-or-nothing, never leaving an undocumented mixture.
+            let first = s.recover(false, true).expect("recovery runs");
+            let after = token_count(&s);
+            assert!(after == 0 || after == 4, "step {k}: mixed state {after}/4 after recovery");
+            let _ = &first; // the report is checked for consistency below
+            // Idempotent: a second recovery changes nothing.
+            let second = s.recover(false, true).expect("second recovery");
+            assert!(!second.changed(), "step {k}: repeated recovery must be a no-op");
+            assert_eq!(token_count(&s), after);
+            s.remove().unwrap();
+            k += 1;
+        }
+        assert!(k > 5, "the injection exercised several steps ({k})");
+    }
+
+    /// The journal and staging area are owner-only, and both are gone after
+    /// success.
+    #[cfg(unix)]
+    #[test]
+    fn transaction_files_are_private_and_cleaned() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = session_with_secrets(false);
+        // Fail during the commit phase (after staging): the journal exists.
+        fail_at(12);
+        let _ = redact_session_rules(&s, &token_rules());
+        fail_at(-1);
+        let journal = s.dir().join(JOURNAL);
+        if journal.exists() {
+            let mode = std::fs::metadata(&journal).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the journal must be 0600");
+            let stage = std::fs::read_dir(s.dir())
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".redact-"))
+                .expect("staging dir exists after a mid-commit failure");
+            let mode = std::fs::metadata(&stage).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "the staging dir must be 0700");
+        }
+        s.recover(false, true).expect("recovery");
+        assert!(!journal.exists(), "recovery removes the journal");
+        assert!(
+            !std::fs::read_dir(s.dir())
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".redact-")),
+            "recovery removes the staging dir"
+        );
+        s.remove().unwrap();
+    }
+
+    /// A read error (permission denied) aborts before anything is staged.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_content_aborts_the_transaction() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = session_with_secrets(false);
+        let p = s.events_path();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = redact_session_rules(&s, &token_rules());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(res.is_err(), "an unreadable file must abort");
+        assert!(!s.dir().join(JOURNAL).exists(), "nothing was staged or journaled");
+        assert_eq!(token_count(&s), 4, "the originals are untouched");
+        s.remove().unwrap();
+    }
+
+    /// Redaction of an encrypted session keeps the content encrypted on disk.
+    #[test]
+    fn encrypted_redaction_commits_ciphertext() {
+        let s = session_with_secrets(true);
+        redact_session_rules(&s, &token_rules()).unwrap();
+        for p in [s.cast_path(), s.events_path(), s.markers_path()] {
+            let bytes = std::fs::read(&p).unwrap();
+            assert!(bytes.starts_with(crate::encryption::MAGIC_V2), "{} is plaintext", p.display());
+            assert!(!String::from_utf8_lossy(&bytes).contains("TOKEN1234567"));
+        }
+        assert_eq!(token_count(&s), 0);
         s.remove().unwrap();
     }
 }

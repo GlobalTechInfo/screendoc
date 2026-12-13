@@ -33,12 +33,16 @@ sha2 = "=0.10.9"
 
  [target.'cfg(windows)'.dependencies]
  ctrlc = "=3.4.2"
+ # Restrictive Windows ACLs (the workspace forbids unsafe; that crate
+ # isolates the DACL FFI).
+ sdoc-winacl = { version = "0.5.0", path = "../sdoc-winacl" }
 
 [dev-dependencies]
 # html_reports only: no rayon/plotters, so the CI bench job stays fast.
 criterion = { version = "=0.8.2", default-features = false, features = [
     "html_reports",
 ] }
+proptest = "=1.12.0"
 tempfile = "=3.27.0"
 
 [[bench]]

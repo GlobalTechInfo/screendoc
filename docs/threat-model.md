@@ -43,8 +43,10 @@ detected. This protects the store against *other* users and against
 someone reading a copy of the session directory, not against an attacker
 who also compromised the key file.
 
-**Mitigations:** 0600 key file, 0700 data root and session dirs; the key
-never leaves the machine and is not embedded in any artifact.
+**Mitigations:** 0600 key file, 0700 data root and session dirs (Unix);
+on Windows an explicit protected DACL restricted to the current user,
+verified on key reads. The key never leaves the machine and is not
+embedded in any artifact.
 `meta.json` stays plaintext by design (listing/pruning without the key)
 and holds only non-secret metadata: id, timestamps, mode, size,
 duration, shell, cwd, Git repository name/branch/commit, and for

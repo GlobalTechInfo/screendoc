@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# release-smoke: validate an installed screendoc binary on this machine.
+#
+# Runs against an isolated temporary store (never your real one) and prints a
+# Markdown results table (also written with --out). Cross-compilation is not
+# validation: run this on each target environment (Linux x86_64/aarch64,
+# macOS, Windows via Git Bash, Termux) and paste the table into the release
+# notes. See docs/release-validation.md for the full checklist.
+#
+# Usage: scripts/release-smoke.sh [--out FILE] [--binary PATH]
+set -u
+OUT=""
+BIN="${SCREENDOC_BIN:-screendoc}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) OUT=$2; shift 2 ;;
+    --binary) BIN=$2; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+command -v "$BIN" >/dev/null 2>&1 || { echo "$BIN is not on PATH" >&2; exit 2; }
+
+TMPD="$(mktemp -d)"
+export HOME="$TMPD"
+trap 'rm -rf "$TMPD"' EXIT
+
+if [ -n "${PREFIX:-}" ] && printf '%s' "$PREFIX" | grep -q com.termux; then
+  PLATFORM="Termux ($(uname -m))"
+else
+  PLATFORM="$(uname -s) $(uname -m)"
+fi
+VERSION="$("$BIN" --version 2>/dev/null | head -1 || echo unknown)"
+VERSION="${VERSION#screendoc }"
+
+rows=()
+row() { rows+=("| $1 | $2 | $3 |"); }
+ok()   { row "$1" "PASS" "$2"; }
+bad()  { row "$1" "FAIL" "$2"; FAILED=$((FAILED + 1)); }
+skip() { row "$1" "SKIP" "$2"; }
+FAILED=0
+
+check() { # check NAME -- command...
+  local name=$1; shift
+  if "$@" >/dev/null 2>&1; then ok "$name" ""; else bad "$name" "command failed"; fi
+}
+
+check "doctor" "$BIN" doctor
+check "record (wrapper)" "$BIN" record --size 80x24 bash -lc 'echo smoke; sleep 0.1'
+ID="$(ls "$HOME/.screendoc/sessions" 2>/dev/null | head -n1)"
+if [ -n "$ID" ]; then
+  ok "session created" "$ID"
+  check "validate" "$BIN" validate "$ID"
+  check "inspect (clean)" "$BIN" inspect "$ID"
+  check "stats" "$BIN" stats "$ID"
+  check "export cast" "$BIN" render "$ID" --cast --out "$TMPD/out"
+  check "export markdown" "$BIN" render "$ID" --md --out "$TMPD/out"
+  check "export json" "$BIN" render "$ID" --export-json --out "$TMPD/out"
+  check "export web" "$BIN" render "$ID" --web --out "$TMPD/out"
+  check "recover (no-op)" "$BIN" recover "$ID"
+else
+  bad "session created" "no session in the isolated store"
+fi
+
+if command -v ffmpeg >/dev/null 2>&1; then
+  [ -n "$ID" ] && check "render gif" "$BIN" render "$ID" --gif --out "$TMPD/out"
+else
+  skip "render gif" "ffmpeg not installed"
+fi
+
+# Encrypted round-trip.
+if "$BIN" record --size 80x24 --encrypt bash -lc 'echo encrypted; exit 0' >/dev/null 2>&1; then
+  EID="$(ls "$HOME/.screendoc/sessions" | tail -n1)"
+  check "encrypted read" "$BIN" play "$EID" --fast
+  check "encrypted validate" "$BIN" validate "$EID"
+  if [ -f "$HOME/.screendoc/sessions/$EID/raw.cast" ]; then
+    if head -c8 "$HOME/.screendoc/sessions/$EID/raw.cast" | grep -q SDOC2ENC; then
+      ok "encrypted at rest" "SDOC2ENC"
+    else
+      bad "encrypted at rest" "plaintext magic"
+    fi
+  fi
+else
+  bad "record --encrypt" "command failed"
+fi
+
+# tmux workflow (real pane streaming, then stop and cleanup check).
+if command -v tmux >/dev/null 2>&1; then
+  TMS="sdoc-smoke-$$"
+  if tmux new-session -d -s "$TMS" 'echo tmux-smoke; sleep 5' 2>/dev/null; then
+    "$BIN" record --tmux "$TMS:0" >/dev/null 2>&1 &
+    REC=$!
+    sleep 1
+    ACTIVE="$(cat "$HOME/.screendoc/current" 2>/dev/null || true)"
+    if [ -n "$ACTIVE" ]; then
+      # Finalize from outside, then shut the recorder down (its own stop
+      # path removes the plaintext capture).
+      "$BIN" stop --session "$ACTIVE" >/dev/null 2>&1
+      ok "tmux stop" "$ACTIVE"
+      kill -TERM "$REC" 2>/dev/null || true
+      for _ in $(seq 1 25); do kill -0 "$REC" 2>/dev/null || break; sleep 0.2; done
+      kill -KILL "$REC" 2>/dev/null || true
+      wait "$REC" 2>/dev/null || true
+      if [ -f "$HOME/.screendoc/sessions/$ACTIVE/raw.bin" ]; then
+        bad "tmux capture cleanup" "raw.bin survived a clean stop"
+      else
+        ok "tmux capture cleanup" "raw.bin removed"
+      fi
+    else
+      bad "tmux record" "no active session"
+      kill -KILL "$REC" 2>/dev/null || true
+    fi
+    tmux kill-session -t "$TMS" 2>/dev/null || true
+  else
+    skip "tmux workflow" "cannot start a tmux server"
+  fi
+else
+  skip "tmux workflow" "tmux not installed"
+fi
+
+echo
+echo "screendoc release smoke - $PLATFORM - v$VERSION - $(date -u +%Y-%m-%d)"
+echo
+echo "| check | result | detail |"
+echo "|---|---|---|"
+printf '%s\n' "${rows[@]}"
+echo
+if [ "$FAILED" -ne 0 ]; then
+  echo "$FAILED check(s) FAILED" >&2
+  exit 1
+fi
+echo "all checks passed or skipped"
+
+if [ -n "$OUT" ]; then
+  {
+    echo "screendoc release smoke - $PLATFORM - v$VERSION - $(date -u +%Y-%m-%d)"
+    echo
+    echo "| check | result | detail |"
+    echo "|---|---|---|"
+    printf '%s\n' "${rows[@]}"
+  } > "$OUT"
+  echo "written to $OUT"
+fi

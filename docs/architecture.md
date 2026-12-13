@@ -98,7 +98,7 @@ must remain readable by old code (unknown fields/events tolerated).
 | build | `cargo build --workspace` |
 | format | `cargo fmt --all` / `cargo fmt --all -- --check` |
 | lint | `cargo lint` (clippy, `-D warnings`) |
-| tests | `cargo test --workspace` |
+| tests | `cargo test --workspace` (includes proptest invariants in `crates/sdoc-core/tests/properties.rs`) |
 | full local gate | `scripts/ci-local.sh` (`--no-fuzz` without nightly) |
 | fuzz (nightly) | `cargo +nightly fuzz run marker\|cast\|redact\|enc` |
 | benchmarks | `cargo bench -p sdoc-core` / `-p sdoc-render` |

@@ -870,8 +870,14 @@ fn check_key_permissions(path: &std::path::Path, meta: &fs::Metadata) -> Result<
 }
 
 #[cfg(not(unix))]
-fn check_key_permissions(_path: &std::path::Path, _meta: &fs::Metadata) -> Result<()> {
-    Ok(())
+fn check_key_permissions(path: &std::path::Path, _meta: &fs::Metadata) -> Result<()> {
+    // Refuse a key file other users can access.
+    sdoc_winacl::verify(path).map_err(|e| {
+        CoreError::Decryption(format!(
+            "key file {} has an unsafe ACL ({e}); expected access for the current user only",
+            path.display()
+        ))
+    })
 }
 
 /// Set the key file to owner-only.
@@ -883,7 +889,9 @@ fn restrict_key_file(path: &std::path::Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn restrict_key_file(_path: &std::path::Path) -> Result<()> {
+fn restrict_key_file(path: &std::path::Path) -> Result<()> {
+    // Windows: an explicit user-only ACL on the key.
+    sdoc_winacl::restrict(path, false)?;
     Ok(())
 }
 
