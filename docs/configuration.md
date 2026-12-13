@@ -41,6 +41,7 @@ Command-line flags win over the config file, which wins over the defaults
 
 | variable | effect |
 |---|---|
+| `SCREENDOC_DATA_ROOT` | override the data root (default `~/.screendoc`); isolates tests, CI and smoke runs on every platform |
 | `SCREENDOC_SESSION` | session id used by hooks and `hook-append` when no `--session` is given |
 | `SCREENDOC_NO_GIT` | set to `1` to skip Git context capture |
 | `NO_COLOR` | disable colored output |

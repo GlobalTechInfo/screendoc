@@ -77,6 +77,8 @@ Before tagging `v*`:
 - [ ] `UPDATE_CLI_REF=1 cargo test -p screendoc --test cli_reference` was
       run if the CLI changed (`docs/cli-reference.md` committed).
 - [ ] `scripts/docs-check.sh` passes (links and referenced files).
+- [ ] `scripts/release-smoke.sh` was run on each target environment and
+      the results are recorded (see [release-validation.md](release-validation.md)).
 - [ ] `scripts/license-audit.sh` was run if dependencies changed.
 - [ ] The docs state which version they describe.
 - [ ] `scripts/release.sh <version>` tags and pushes; the `release`

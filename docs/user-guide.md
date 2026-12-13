@@ -180,8 +180,13 @@ matched credential, and it always states its limitations: regex detection
 is best-effort and cannot guarantee that every secret is found. With
 `--apply` it redacts after confirmation and exits 0.
 
-Exit codes are stable for scripts: `0` no findings, `1` findings, `2`
-scan error. `--json` emits:
+Exit codes are stable for scripts: `0` clean (every artifact inspected),
+`1` findings, `2` scan error, `3` incomplete - some persisted artifact
+could not be inspected (e.g. a rendered frame image, which text scanning
+cannot prove safe). `--apply` refuses to redact while the inspection is
+incomplete. The scan covers the whole canonical session inventory: cast,
+events, markers, metadata, a leftover tmux capture (`raw.bin`), recovery
+backups, scratch files and `frames/`. `--json` emits:
 
 ```json
 {
@@ -275,7 +280,8 @@ run - nothing is sent anywhere. Set `SCREENDOC_NO_GIT=1` to opt out.
 ```
 
 Sessions capture terminal output, which is assumed to contain secrets:
-directories are 0700 and files 0600 on Unix. `screendoc doctor` reports
+directories are 0700 and files 0600 on Unix; on Windows the store and key
+get an explicit ACL for the current user only. `screendoc doctor` reports
 storage permissions that are wider than that, symlinked session paths,
 and a symlinked or non-regular key file, with the exact `chmod` to fix
 each.

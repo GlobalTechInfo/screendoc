@@ -10,7 +10,7 @@
 //! The report is best-effort by nature: regular expressions cannot
 //! guarantee that every secret is found (see [`InspectReport::limitations`]).
 
-use crate::err::Result;
+use crate::err::{CoreError, Result};
 use crate::redact::{CompiledRule, mask_rules};
 use crate::session::Session;
 
@@ -28,6 +28,48 @@ pub struct SecretFinding {
     /// Masked context: the match is replaced by the rule name, and the
     /// surrounding text is itself masked with every rule.
     pub preview: String,
+    /// Whether redaction rewrites this field. Findings in structural
+    /// fields (event type, sizes, shell, …) are reported but cannot be
+    /// masked, so an apply never claims to have handled them.
+    pub editable: bool,
+}
+
+/// Per-artifact inspection outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactStatusKind {
+    /// Scanned; no match.
+    Inspected,
+    /// Scanned; matches found (redaction masks them).
+    Sanitized,
+    /// Removed because it cannot be proven to match sanitized source.
+    Invalidated,
+    /// Cannot be scanned safely (e.g. rendered images).
+    Unsupported,
+    /// Could not be read.
+    Failed,
+}
+
+impl std::fmt::Display for ArtifactStatusKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Inspected => "inspected",
+            Self::Sanitized => "sanitized",
+            Self::Invalidated => "invalidated",
+            Self::Unsupported => "unsupported",
+            Self::Failed => "failed",
+        })
+    }
+}
+
+/// One artifact's inspection outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactStatus {
+    /// Artifact name relative to the session directory.
+    pub file: String,
+    /// Outcome.
+    pub status: ArtifactStatusKind,
+    /// Why (never contains matched values).
+    pub detail: String,
 }
 
 /// Result of a preflight scan.
@@ -43,9 +85,26 @@ pub struct InspectReport {
     pub findings: Vec<SecretFinding>,
     /// What the scan could not do; always non-empty.
     pub limitations: Vec<String>,
+    /// Per-artifact outcome, from the canonical session inventory.
+    pub artifacts: Vec<ArtifactStatus>,
 }
 
 impl InspectReport {
+    /// Whether every artifact was inspected, sanitized or invalidated.
+    ///
+    /// A "clean" Safe Share result requires this: an uninspectable artifact
+    /// (a rendered image, an unreadable file) must never look clean.
+    pub fn is_complete(&self) -> bool {
+        self.artifacts.iter().all(|a| {
+            matches!(
+                a.status,
+                ArtifactStatusKind::Inspected
+                    | ArtifactStatusKind::Sanitized
+                    | ArtifactStatusKind::Invalidated
+            )
+        })
+    }
+
     /// The documented JSON form (`--json`).
     pub fn to_json(&self, applied: bool) -> serde_json::Value {
         let mut by_rule = std::collections::BTreeMap::<&str, usize>::new();
@@ -71,6 +130,12 @@ impl InspectReport {
                 "by_file": by_file,
             },
             "limitations": self.limitations,
+            "complete": self.is_complete(),
+            "artifacts": self.artifacts.iter().map(|a| serde_json::json!({
+                "file": a.file,
+                "status": a.status.to_string(),
+                "detail": a.detail,
+            })).collect::<Vec<_>>(),
             "applied": applied,
         })
     }
@@ -94,7 +159,86 @@ pub fn default_limitations() -> Vec<String> {
 
 /// Scan a session for likely secrets without modifying it.
 pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<InspectReport> {
+    match crate::session::with_session_lock(session.dir(), || inspect_locked(session, rules)) {
+        Ok(r) => Ok(r),
+        // Read-only storage: the lock file cannot be created, but nothing can
+        // change concurrently on a read-only mount either.
+        Err(CoreError::Io(e)) if is_read_only(&e) => inspect_locked(session, rules),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether an I/O error means the store is read-only.
+fn is_read_only(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || e.raw_os_error() == Some(30) // EROFS (Linux)
+        || e.raw_os_error() == Some(5) // EROFS/access denied (Windows)
+}
+
+fn inspect_locked(session: &Session, rules: &[CompiledRule]) -> Result<InspectReport> {
     let mut findings = Vec::new();
+    let mut artifacts: Vec<ArtifactStatus> = Vec::new();
+
+    // Inventory-driven pass: anything the typed scan below does not cover
+    // (raw capture, recovery backups, scratch files, frames) is handled
+    // here, so no persisted artifact is silently omitted.
+    let primary = ["raw.cast", "events.jsonl", "markers.jsonl", "meta.json"];
+    for art in session.artifacts()? {
+        if primary.contains(&art.name.as_str()) {
+            continue;
+        }
+        if art.kind == crate::session::ArtifactKind::Derived {
+            artifacts.push(ArtifactStatus {
+                file: art.name,
+                status: ArtifactStatusKind::Unsupported,
+                detail: "rendered image: text scanning cannot prove it safe; redaction deletes it"
+                    .into(),
+            });
+            continue;
+        }
+        let before = findings.len();
+        match std::fs::read(&art.path) {
+            Err(e) => artifacts.push(ArtifactStatus {
+                file: art.name,
+                status: ArtifactStatusKind::Failed,
+                detail: format!("cannot be read ({e})"),
+            }),
+            Ok(bytes) if bytes.is_empty() => artifacts.push(ArtifactStatus {
+                file: art.name,
+                status: ArtifactStatusKind::Inspected,
+                detail: "empty".into(),
+            }),
+            Ok(bytes)
+                if session.is_encrypted()
+                    && art.name != "raw.bin"
+                    && (bytes.starts_with(crate::encryption::MAGIC)
+                        || bytes.starts_with(crate::encryption::MAGIC_V2)) =>
+            {
+                artifacts.push(ArtifactStatus {
+                    file: art.name,
+                    status: ArtifactStatusKind::Inspected,
+                    detail: "encrypted at rest: no plaintext to scan".into(),
+                })
+            }
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                for (n, line) in text.lines().enumerate() {
+                    scan_text(&mut findings, rules, &art.name, "text", n + 1, line);
+                }
+                let hit = findings.len() - before;
+                artifacts.push(ArtifactStatus {
+                    file: art.name,
+                    // Read-only: a match is reported, not called sanitized.
+                    status: ArtifactStatusKind::Inspected,
+                    detail: if hit > 0 {
+                        format!("{hit} match(es) found (redaction masks them)")
+                    } else {
+                        "scanned".into()
+                    },
+                });
+            }
+        }
+    }
 
     // raw.cast: the payload of o/i events (as written by redaction).
     let cast_text = session.read_cast_text()?;
@@ -119,8 +263,9 @@ pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<Insp
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
             && let Some(obj) = v.as_object()
         {
-            for field in ["command", "title", "reason"] {
-                if let Some(text) = obj.get(field).and_then(|v| v.as_str()) {
+            // Every string field, so a future field is not silently unscanned.
+            for (field, value) in obj {
+                if let Some(text) = value.as_str() {
                     scan_text(&mut findings, rules, "events.jsonl", field, n + 1, text);
                 }
             }
@@ -135,8 +280,8 @@ pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<Insp
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
             && let Some(marker) = v.get("marker").and_then(|m| m.as_object())
         {
-            for field in ["command", "title"] {
-                if let Some(text) = marker.get(field).and_then(|v| v.as_str()) {
+            for (field, value) in marker {
+                if let Some(text) = value.as_str() {
                     scan_text(&mut findings, rules, "markers.jsonl", field, n + 1, text);
                 }
             }
@@ -157,13 +302,44 @@ pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<Insp
         scan_text(&mut findings, rules, "meta.json", "git.branch", 1, &g.branch);
     }
 
+    for name in primary {
+        let hits = findings.iter().filter(|f| f.file == name).count();
+        artifacts.push(ArtifactStatus {
+            file: name.to_string(),
+            status: ArtifactStatusKind::Inspected,
+            detail: if hits > 0 {
+                format!("{hits} match(es) found (redaction masks them)")
+            } else {
+                "scanned".into()
+            },
+        });
+    }
+    artifacts.sort_by(|a, b| a.file.cmp(&b.file));
+
     Ok(InspectReport {
         session: session.id().to_string(),
         encrypted: session.is_encrypted(),
         rules: rules.iter().map(|r| r.name.clone()).collect(),
         findings,
         limitations: default_limitations(),
+        artifacts,
     })
+}
+
+/// The shared field policy: which text fields redaction rewrites.
+///
+/// Inspection scans every string field, but only these are editable - a
+/// match in structural data (an event type, a terminal size, the shell
+/// name) cannot be masked without corrupting the record.
+pub fn is_editable(file: &str, field: &str) -> bool {
+    match file {
+        "events.jsonl" => matches!(field, "command" | "title" | "reason"),
+        "markers.jsonl" => matches!(field, "command" | "title"),
+        "meta.json" => matches!(field, "title" | "group" | "cwd" | "git.repo" | "git.branch"),
+        // Cast payloads, the raw capture, hook scripts and scratch files
+        // are masked as text; unparsed lines are preserved as-is.
+        _ => field != "unparsed",
+    }
 }
 
 /// Apply every rule to one text field and record each match.
@@ -183,6 +359,7 @@ fn scan_text(
                 field: field.to_string(),
                 line,
                 preview: masked_preview(text, m.start(), m.end(), &rule.name, rules),
+                editable: is_editable(file, field),
             });
         }
     }
@@ -354,6 +531,52 @@ mod tests {
         }
         assert_eq!(v["applied"], false);
         assert_eq!(v["counts"]["total"], 0);
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn every_inventoried_artifact_is_inspected_or_flagged() -> Result<()> {
+        let m = meta();
+        let s = Session::create(&m)?;
+        // A leftover tmux capture with a secret.
+        std::fs::write(s.raw_capture_path(), "AKIAIOSFODNN7EXAMPLE\n")?;
+        // A recovery backup with a secret.
+        let bdir = s.dir().join(".recovery-backup-1");
+        std::fs::create_dir_all(&bdir)?;
+        std::fs::write(bdir.join("raw.cast"), "ghp_ABCDEFghijklmnopQKLMNOpqrs\n")?;
+        // Derived frames cannot be scanned.
+        std::fs::create_dir_all(s.frames_dir())?;
+        std::fs::write(s.frames_dir().join("f.png"), b"png")?;
+
+        let report = inspect_session(&s, &secret_rules())?;
+        assert!(report.findings.iter().any(|f| f.file == "raw.bin"), "{:?}", report.findings);
+        assert!(report.findings.iter().any(|f| f.file.starts_with(".recovery-backup-")));
+        let status =
+            |name: &str| report.artifacts.iter().find(|a| a.file == name).map(|a| a.status);
+        assert_eq!(status("frames/f.png"), Some(ArtifactStatusKind::Unsupported));
+        assert_eq!(status("raw.bin"), Some(ArtifactStatusKind::Inspected));
+        assert!(!report.is_complete(), "an unscannable artifact means incomplete");
+        for f in &report.findings {
+            assert!(!f.preview.contains("AKIAIOSFODNN7EXAMPLE"), "leak: {}", f.preview);
+            assert!(!f.preview.contains("ghp_ABCDEF"), "leak: {}", f.preview);
+        }
+        let v = report.to_json(false);
+        assert_eq!(v["complete"], false);
+        assert!(v["artifacts"].as_array().unwrap().iter().any(|a| a["status"] == "unsupported"));
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_clean_session_is_complete() -> Result<()> {
+        let m = meta();
+        let s = Session::create(&m)?;
+        let report = inspect_session(&s, &secret_rules())?;
+        assert!(report.is_complete());
+        for name in ["meta.json", "events.jsonl", "markers.jsonl", "raw.cast"] {
+            assert!(report.artifacts.iter().any(|a| a.file == name), "{name} missing");
+        }
         s.remove()?;
         Ok(())
     }

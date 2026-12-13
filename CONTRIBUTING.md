@@ -43,6 +43,10 @@ for t in marker cast redact enc; do cargo +nightly fuzz run "$t"; done
 - **CLI changes regenerate the reference.**
   `UPDATE_CLI_REF=1 cargo test -p screendoc --test cli_reference` rewrites
   `docs/cli-reference.md`; CI fails when it is stale.
+- **Invariants go through proptest.** Structural properties
+  (round-trips, idempotence, chunk invariance) belong in
+  `crates/sdoc-core/tests/properties.rs`; example-based tests stay for
+  specific cases.
 - **No new lints, no new `#[allow]`.** Clippy is `-D warnings`; if a
   lint is wrong, fix the code (or argue it in the PR, not a pragma).
 - **Every behavior ships with a test.** Unit tests in-crate; CLI surface

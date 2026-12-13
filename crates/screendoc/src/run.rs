@@ -1294,18 +1294,20 @@ fn redact(
                 "event_replacements": summary.event_replacements,
                 "marker_replacements": summary.marker_replacements,
                 "meta_replacements": summary.meta_replacements,
+                "aux_replacements": summary.aux_replacements,
                 "files_inspected": summary.files_inspected,
                 "by_rule": summary.by_rule,
             })
         );
     } else {
         println!(
-            "{} masked {} cast, {} event, {} marker, {} metadata occurrence(s) in {} ({} file(s) inspected).",
+            "{} masked {} cast, {} event, {} marker, {} metadata, {} auxiliary occurrence(s) in {} ({} file(s) inspected).",
             "✓".green().bold(),
             summary.cast_replacements,
             summary.event_replacements,
             summary.marker_replacements,
             summary.meta_replacements,
+            summary.aux_replacements,
             id.bold(),
             summary.files_inspected.len()
         );
@@ -1583,8 +1585,15 @@ fn inspect(
         }
     };
 
+    // Fail closed: an artifact that could not be inspected means the result
+    // is not clean, whatever the findings say. The report is still printed.
+    let complete = report.is_complete();
+    let mut refused = false;
+
     let mut applied = false;
-    if apply && !report.findings.is_empty() {
+    if apply && !complete {
+        refused = true;
+    } else if apply && !report.findings.is_empty() {
         if !yes {
             print!("Apply redaction with {} rule(s) to {id} (irreversible)? [y/N] ", rules.len());
             std::io::stdout().flush()?;
@@ -1597,6 +1606,15 @@ fn inspect(
         }
         let summary = redact_session_rules(&session, &rules)?;
         applied = true;
+        // Matches in fields redaction does not rewrite remain.
+        let remaining = report.findings.iter().filter(|f| !f.editable).count();
+        if remaining > 0 {
+            println!(
+                "{} {} finding(s) are in structural data that redaction does not rewrite (see the report).",
+                "⚠".yellow().bold(),
+                remaining
+            );
+        }
         if !json {
             println!(
                 "{} masked {} occurrence(s) in {}.",
@@ -1620,11 +1638,22 @@ fn inspect(
         for f in &report.findings {
             println!("  {}:{} {:<10} [{}] {}", f.file, f.line, f.field, f.rule, f.preview);
         }
-        if report.findings.is_empty() {
+        for a in &report.artifacts {
+            if a.status != sdoc_core::inspect::ArtifactStatusKind::Inspected {
+                println!("  {:<28} {:<12} {}", a.file, a.status.to_string(), a.detail);
+            }
+        }
+        if !complete {
+            println!(
+                "{} inspection is incomplete: some artifacts could not be checked.",
+                "⚠".yellow().bold()
+            );
+        }
+        if report.findings.is_empty() && complete {
             println!("{} no findings.", "✓".green().bold());
-        } else {
+        } else if !report.findings.is_empty() {
             println!("{} {} finding(s).", "✗".red().bold(), report.findings.len());
-            if !applied {
+            if !applied && complete {
                 let mut cmd = format!("screendoc inspect {id}");
                 if !secret {
                     cmd.push_str(" --no-secret");
@@ -1643,7 +1672,17 @@ fn inspect(
             println!("  {}", format!("note: {l}").dimmed());
         }
     }
-    if applied || report.findings.is_empty() { Ok(0) } else { Ok(1) }
+    let uneditable_left = report.findings.iter().filter(|f| !f.editable).count();
+    if applied && uneditable_left == 0 {
+        Ok(0)
+    } else if refused || !complete {
+        // Incomplete wins over findings: the scan did not cover everything.
+        Ok(3)
+    } else if report.findings.is_empty() {
+        Ok(0)
+    } else {
+        Ok(1)
+    }
 }
 
 /// `screendoc recover [id] [--dry-run] [--json]`.
