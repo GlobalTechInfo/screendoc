@@ -149,18 +149,15 @@ fn compute_redaction(
     // Stamps are taken *before* reading: a write that lands between the read
     // and the stamp would otherwise be paired with stale content.
     let stamp_of = |p: &std::path::Path| fs::metadata(p).map(|m| (m.len(), m.modified().ok())).ok();
-    let mut stamps = std::collections::HashMap::new();
-    for p in [
-        session.cast_path(),
-        session.events_path(),
-        session.markers_path(),
-        session.meta_path(),
-        session.raw_capture_path(),
-    ] {
-        stamps.insert(p.clone(), stamp_of(&p));
-    }
-    let mut push = |name: &str, plain: String, encrypt: bool, path: &std::path::Path| {
-        let stamp = stamps.get(path).cloned().flatten();
+    let st_cast = stamp_of(&session.cast_path());
+    let st_events = stamp_of(&session.events_path());
+    let st_markers = stamp_of(&session.markers_path());
+    let st_meta = stamp_of(&session.meta_path());
+    let st_raw = stamp_of(&session.raw_capture_path());
+    let mut push = |name: &str,
+                    plain: String,
+                    encrypt: bool,
+                    stamp: Option<(u64, Option<std::time::SystemTime>)>| {
         staged.push(Staged { name: name.into(), plain: plain.into_bytes(), encrypt, stamp });
     };
 
@@ -193,7 +190,7 @@ fn compute_redaction(
         out.push_str(line);
         out.push('\n');
     }
-    push("raw.cast", out, true, &session.cast_path());
+    push("raw.cast", out, true, st_cast);
 
     // Event log: mask command text, chapter titles and the end reason.
     summary.files_inspected.push("events.jsonl".into());
@@ -228,7 +225,7 @@ fn compute_redaction(
         out.push_str(line);
         out.push('\n');
     }
-    push("events.jsonl", out, true, &session.events_path());
+    push("events.jsonl", out, true, st_events);
 
     // Marker log: command text (cmd / cmd_start) and chapter titles.
     summary.files_inspected.push("markers.jsonl".into());
@@ -256,7 +253,7 @@ fn compute_redaction(
         out.push_str(line);
         out.push('\n');
     }
-    push("markers.jsonl", out, true, &session.markers_path());
+    push("markers.jsonl", out, true, st_markers);
 
     // Metadata: user-provided free text only. `shell` and the id are not
     // content the terminal produced, and `sessions` are listed by title.
@@ -286,7 +283,7 @@ fn compute_redaction(
         }
     }
     if meta_changed {
-        push("meta.json", serde_json::to_string_pretty(&meta)?, false, &session.meta_path());
+        push("meta.json", serde_json::to_string_pretty(&meta)?, false, st_meta);
     }
 
     // A leftover tmux capture is plaintext terminal content: mask it too.
@@ -298,7 +295,7 @@ fn compute_redaction(
             add_by_rule(&mut summary.by_rule, &counts);
             if masked != text {
                 // The capture is plaintext by nature (tmux writes it); mask in place.
-                push("raw.bin", masked, false, &session.raw_capture_path());
+                push("raw.bin", masked, false, st_raw);
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -324,6 +321,7 @@ fn compute_redaction(
         if skip {
             continue;
         }
+        let stamp = stamp_of(&art.path);
         let bytes = match fs::read(&art.path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -339,7 +337,7 @@ fn compute_redaction(
         summary.aux_replacements += total_of(&counts);
         add_by_rule(&mut summary.by_rule, &counts);
         if masked != text {
-            push(&art.name, masked, false, &art.path);
+            push(&art.name, masked, false, stamp);
         }
     }
 
