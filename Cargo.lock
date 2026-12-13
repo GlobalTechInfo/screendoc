@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "screendoc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "sdoc-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aes-gcm",
  "criterion",
@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "sdoc-record"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "portable-pty",
@@ -2209,7 +2209,7 @@ dependencies = [
 
 [[package]]
 name = "sdoc-render"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2225,7 +2225,7 @@ dependencies = [
 
 [[package]]
 name = "sdoc-winacl"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]

@@ -4,6 +4,51 @@ All notable changes to this project are documented in this file, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-13
+
+Security hardening. All 7 items of the v3 roadmap plus the review follow-ups.
+
+### Added
+
+- `sdoc-winacl`: explicit, verified Windows ACLs for the session store and
+  the key file (a protected DACL for the current user; owner checked).
+- A canonical session artifact inventory shared by inspection and
+  redaction, and a cross-platform security test suite
+  (`crates/screendoc/tests/security.rs`).
+- Recovery/failure-injection stress suite and proptest invariants.
+- `SCREENDOC_DATA_ROOT` to relocate the store (tests, CI, smoke runs).
+- `scripts/release-smoke.sh` and `docs/release-validation.md`.
+- Recovery of interrupted redactions (`recover` resolves the journal).
+
+### Changed
+
+- `inspect` (Safe Share) covers every persisted artifact - raw capture,
+  recovery backups, scratch files, hook scripts, staging - and **fails
+  closed** with exit 3 when an artifact cannot be inspected; `--apply`
+  refuses then. A clean 0 means everything was checked.
+- Redaction is a journaled multi-file transaction (staged, validated,
+  digest-verified, rolled back or finished by recovery).
+- Appends, rewrites and redaction commits are serialized through one
+  session lock; appends refuse while a redaction is pending.
+- `record` and appends are stamped and verified against concurrent writes.
+- Finalized sessions refuse unsealed encrypted logs on read.
+
+### Fixed
+
+- Empty encrypted files decrypt as empty streams.
+- Blank cast lines, string timestamps and CR-overwritten lines are handled
+  by validation, analytics and exports.
+- Windows: the installer no longer deletes its temp dir before installing;
+  elevated-runner ACL ownership is accepted.
+
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `url` 2.5.9
+  (RUSTSEC-2026-0592); non-yanked `serde` 1.0.230, `pin-project-lite`
+  0.2.19, `owned_ttf_parser` 0.25.3, `ab_glyph` 0.2.33.
+- Read paths never create a key; data root and key files reject symlinks
+  and unsafe permissions/ACLs.
+
 ## [0.5.0] - 2026-12-11
 
 Security, reliability, product and documentation work from the

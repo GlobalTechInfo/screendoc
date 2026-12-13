@@ -35,7 +35,7 @@ sha2 = "=0.10.9"
  ctrlc = "=3.4.2"
  # Restrictive Windows ACLs (the workspace forbids unsafe; that crate
  # isolates the DACL FFI).
- sdoc-winacl = { version = "0.5.0", path = "../sdoc-winacl" }
+ sdoc-winacl = { version = "0.5.1", path = "../sdoc-winacl" }
 
 [dev-dependencies]
 # html_reports only: no rayon/plotters, so the CI bench job stays fast.
