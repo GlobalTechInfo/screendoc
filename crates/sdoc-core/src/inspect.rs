@@ -10,7 +10,7 @@
 //! The report is best-effort by nature: regular expressions cannot
 //! guarantee that every secret is found (see [`InspectReport::limitations`]).
 
-use crate::err::Result;
+use crate::err::{CoreError, Result};
 use crate::redact::{CompiledRule, mask_rules};
 use crate::session::Session;
 
@@ -28,6 +28,10 @@ pub struct SecretFinding {
     /// Masked context: the match is replaced by the rule name, and the
     /// surrounding text is itself masked with every rule.
     pub preview: String,
+    /// Whether redaction rewrites this field. Findings in structural
+    /// fields (event type, sizes, shell, …) are reported but cannot be
+    /// masked, so an apply never claims to have handled them.
+    pub editable: bool,
 }
 
 /// Per-artifact inspection outcome.
@@ -155,7 +159,20 @@ pub fn default_limitations() -> Vec<String> {
 
 /// Scan a session for likely secrets without modifying it.
 pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<InspectReport> {
-    crate::session::with_session_lock(session.dir(), || inspect_locked(session, rules))
+    match crate::session::with_session_lock(session.dir(), || inspect_locked(session, rules)) {
+        Ok(r) => Ok(r),
+        // Read-only storage: the lock file cannot be created, but nothing can
+        // change concurrently on a read-only mount either.
+        Err(CoreError::Io(e)) if is_read_only(&e) => inspect_locked(session, rules),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether an I/O error means the store is read-only.
+fn is_read_only(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || e.raw_os_error() == Some(30) // EROFS (Linux)
+        || e.raw_os_error() == Some(5) // EROFS/access denied (Windows)
 }
 
 fn inspect_locked(session: &Session, rules: &[CompiledRule]) -> Result<InspectReport> {
@@ -309,6 +326,22 @@ fn inspect_locked(session: &Session, rules: &[CompiledRule]) -> Result<InspectRe
     })
 }
 
+/// The shared field policy: which text fields redaction rewrites.
+///
+/// Inspection scans every string field, but only these are editable - a
+/// match in structural data (an event type, a terminal size, the shell
+/// name) cannot be masked without corrupting the record.
+pub fn is_editable(file: &str, field: &str) -> bool {
+    match file {
+        "events.jsonl" => matches!(field, "command" | "title" | "reason"),
+        "markers.jsonl" => matches!(field, "command" | "title"),
+        "meta.json" => matches!(field, "title" | "group" | "cwd" | "git.repo" | "git.branch"),
+        // Cast payloads, the raw capture, hook scripts and scratch files
+        // are masked as text; unparsed lines are preserved as-is.
+        _ => field != "unparsed",
+    }
+}
+
 /// Apply every rule to one text field and record each match.
 fn scan_text(
     findings: &mut Vec<SecretFinding>,
@@ -326,6 +359,7 @@ fn scan_text(
                 field: field.to_string(),
                 line,
                 preview: masked_preview(text, m.start(), m.end(), &rule.name, rules),
+                editable: is_editable(file, field),
             });
         }
     }

@@ -146,8 +146,21 @@ fn compute_redaction(
 ) -> Result<(RedactSummary, Vec<Staged>)> {
     let mut summary = RedactSummary::default();
     let mut staged: Vec<Staged> = Vec::new();
+    // Stamps are taken *before* reading: a write that lands between the read
+    // and the stamp would otherwise be paired with stale content.
+    let stamp_of = |p: &std::path::Path| fs::metadata(p).map(|m| (m.len(), m.modified().ok())).ok();
+    let mut stamps = std::collections::HashMap::new();
+    for p in [
+        session.cast_path(),
+        session.events_path(),
+        session.markers_path(),
+        session.meta_path(),
+        session.raw_capture_path(),
+    ] {
+        stamps.insert(p.clone(), stamp_of(&p));
+    }
     let mut push = |name: &str, plain: String, encrypt: bool, path: &std::path::Path| {
-        let stamp = fs::metadata(path).map(|m| (m.len(), m.modified().ok())).ok();
+        let stamp = stamps.get(path).cloned().flatten();
         staged.push(Staged { name: name.into(), plain: plain.into_bytes(), encrypt, stamp });
     };
 
@@ -682,6 +695,11 @@ fn mask_plain(text: &str, re: &Regex, replacement: &str) -> (String, usize) {
 /// The redaction journal, inside the session directory.
 const JOURNAL: &str = ".redaction-journal.json";
 
+/// Whether an unfinished redaction journal exists in `dir`.
+pub(crate) fn redaction_pending(dir: &std::path::Path) -> bool {
+    dir.join(JOURNAL).exists()
+}
+
 thread_local! {
     /// Failure injection for tests: -1 = never, 0 = fail now, n = fail after
     /// n more checkpoints.
@@ -742,6 +760,9 @@ fn validate_staged(name: &str, bytes: &[u8]) -> Result<()> {
         }
         "raw.cast" => {
             for (n, line) in text.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
                 if let Some(p) = crate::session::cast_line_problem(line) {
                     return bad(format!("line {}: {p}", n + 1));
                 }
@@ -927,7 +948,7 @@ pub(crate) fn rollback_redaction(
 ) -> Result<Option<(crate::session::RecoveryAction, String)>> {
     use crate::session::RecoveryAction;
     let journal = session.dir().join(JOURNAL);
-    let doc: serde_json::Value = match fs::read_to_string(&journal) {
+    let mut doc: serde_json::Value = match fs::read_to_string(&journal) {
         Ok(t) => serde_json::from_str(&t)
             .map_err(|e| CoreError::Other(format!("unreadable redaction journal: {e}")))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -959,22 +980,32 @@ pub(crate) fn rollback_redaction(
     let stage = session.dir().join(&stage_name);
     let all_committed =
         !files.is_empty() && files.iter().all(|f| f["committed"].as_bool().unwrap_or(false));
+    let rolled_back = doc["state"] == "rolled_back";
 
+    // Prerequisites are checked in both modes: a dry run must not preview a
+    // change that the real run would refuse (a missing stage hides a mixed
+    // state when not all files committed and no rollback was recorded).
+    if !all_committed && !rolled_back && !stage.exists() {
+        return Ok(Some((
+            RecoveryAction::Corrupt,
+            "redaction staging directory is missing before all files were committed; the journal was kept".into(),
+        )));
+    }
     if dry_run {
-        let detail = if all_committed || !stage.exists() {
+        let detail = if all_committed || rolled_back || !stage.exists() {
             "would finish the interrupted redaction cleanup"
         } else {
             "would roll back the interrupted redaction"
         };
         return Ok(Some((RecoveryAction::WouldChange, detail.to_string())));
     }
-
-    if !all_committed && !stage.exists() {
-        // Some files may already be replaced: a missing staging area hides a
-        // potentially mixed state. Keep the journal for inspection.
+    if rolled_back {
+        // Restoration completed earlier; only the cleanup is left.
+        remove_stage(&stage)?;
+        fs::remove_file(&journal)?;
         return Ok(Some((
-            RecoveryAction::Corrupt,
-            "redaction staging directory is missing before all files were committed; the journal was kept".into(),
+            RecoveryAction::RolledBack,
+            "finished the cleanup of a rolled-back redaction".into(),
         )));
     }
 
@@ -988,6 +1019,23 @@ pub(crate) fn rollback_redaction(
             RecoveryAction::RolledBack,
             "completed the interrupted redaction cleanup".into(),
         )));
+    }
+
+    // Verify the destinations were not edited after the transaction started:
+    // restoring over a newer edit would silently discard it.
+    for f in &files {
+        if !f["committed"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let name = f["name"].as_str().unwrap_or_default();
+        let expected = f["sha256"].as_str().unwrap_or_default();
+        let actual = fs::read(session.dir().join(name)).map(|b| sha256_hex(&b)).unwrap_or_default();
+        if actual != expected {
+            return Ok(Some((
+                RecoveryAction::Corrupt,
+                format!("`{name}` changed after the interrupted redaction; the journal was kept"),
+            )));
+        }
     }
 
     // Roll back: only if every already-replaced file still has its original.
@@ -1011,6 +1059,10 @@ pub(crate) fn rollback_redaction(
             crate::session::write_private_file(&session.dir().join(name), &bytes)?;
         }
     }
+    // Record that restoration is done *before* deleting the evidence: if we
+    // die in between, the next recovery sees `rolled_back` and only cleans up.
+    doc["state"] = serde_json::json!("rolled_back");
+    crate::session::write_private_file(&journal, doc.to_string().as_bytes())?;
     remove_stage(&stage)?;
     fs::remove_file(&journal)?;
     Ok(Some((
@@ -1441,34 +1493,46 @@ mod tests {
     #[test]
     fn transaction_files_are_private_and_cleaned() {
         use std::os::unix::fs::PermissionsExt;
-        let s = session_with_secrets(false);
-        // Fail during the commit phase (after staging): the journal exists.
-        fail_at(12);
-        let _ = redact_session_rules(&s, &token_rules());
-        fail_at(-1);
-        let journal = s.dir().join(JOURNAL);
-        if journal.exists() {
-            let mode = std::fs::metadata(&journal).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "the journal must be 0600");
-            let stage = std::fs::read_dir(s.dir())
-                .unwrap()
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".redact-"))
-                .expect("staging dir exists after a mid-commit failure");
-            let mode = std::fs::metadata(&stage).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700, "the staging dir must be 0700");
+        // Find the first checkpoint whose failure leaves a journal behind
+        // (no hard-coded step number that could drift).
+        let mut checked = false;
+        for k in 0..40 {
+            let s = session_with_secrets(false);
+            fail_at(k);
+            let res = redact_session_rules(&s, &token_rules());
+            fail_at(-1);
+            let journal = s.dir().join(JOURNAL);
+            if res.is_ok() {
+                s.remove().unwrap();
+                break;
+            }
+            if journal.exists() {
+                let mode = std::fs::metadata(&journal).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "the journal must be 0600");
+                let stage = std::fs::read_dir(s.dir())
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".redact-"))
+                    .expect("staging dir exists after a mid-commit failure");
+                let mode = std::fs::metadata(&stage).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "the staging dir must be 0700");
+                s.recover(false, true).expect("recovery");
+                assert!(!journal.exists(), "recovery removes the journal");
+                assert!(
+                    !std::fs::read_dir(s.dir())
+                        .unwrap()
+                        .flatten()
+                        .any(|e| e.file_name().to_string_lossy().starts_with(".redact-")),
+                    "recovery removes the staging dir"
+                );
+                checked = true;
+                s.remove().unwrap();
+                break;
+            }
+            s.remove().unwrap();
         }
-        s.recover(false, true).expect("recovery");
-        assert!(!journal.exists(), "recovery removes the journal");
-        assert!(
-            !std::fs::read_dir(s.dir())
-                .unwrap()
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with(".redact-")),
-            "recovery removes the staging dir"
-        );
-        s.remove().unwrap();
+        assert!(checked, "some checkpoint must leave a journal to inspect");
     }
 
     /// A read error (permission denied) aborts before anything is staged.

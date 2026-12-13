@@ -99,8 +99,11 @@ if command -v tmux >/dev/null 2>&1; then
     if [ -n "$ACTIVE" ]; then
       # Finalize from outside, then shut the recorder down (its own stop
       # path removes the plaintext capture).
-      "$BIN" stop --session "$ACTIVE" >/dev/null 2>&1
-      ok "tmux stop" "$ACTIVE"
+      if "$BIN" stop --session "$ACTIVE" >/dev/null 2>&1; then
+        ok "tmux stop" "$ACTIVE"
+      else
+        bad "tmux stop" "stop returned an error"
+      fi
       kill -TERM "$REC" 2>/dev/null || true
       for _ in $(seq 1 25); do kill -0 "$REC" 2>/dev/null || break; sleep 0.2; done
       kill -KILL "$REC" 2>/dev/null || true
@@ -129,12 +132,7 @@ echo "| check | result | detail |"
 echo "|---|---|---|"
 printf '%s\n' "${rows[@]}"
 echo
-if [ "$FAILED" -ne 0 ]; then
-  echo "$FAILED check(s) FAILED" >&2
-  exit 1
-fi
-echo "all checks passed or skipped"
-
+# Write the requested report even when checks failed.
 if [ -n "$OUT" ]; then
   {
     echo "screendoc release smoke - $PLATFORM - v$VERSION - $(date -u +%Y-%m-%d)"
@@ -145,3 +143,8 @@ if [ -n "$OUT" ]; then
   } > "$OUT"
   echo "written to $OUT"
 fi
+if [ "$FAILED" -ne 0 ]; then
+  echo "$FAILED check(s) FAILED" >&2
+  exit 1
+fi
+echo "all checks passed or skipped"

@@ -490,14 +490,28 @@ impl Session {
     pub fn append_event(&self, ev: &Event) -> Result<()> {
         use std::io::Write as _;
         let line = serde_json::to_string(ev)?;
-        if self.encrypted {
-            self.append_encrypted(&self.events_path(), crate::encryption::FileKind::Events, &line)?;
-        } else {
-            let mut f =
-                fs::OpenOptions::new().create(true).append(true).open(self.events_path())?;
-            writeln!(f, "{line}")?;
-        }
-        Ok(())
+        // Appends and redaction commits are mutually exclusive, and an
+        // unfinished redaction must be recovered before new edits.
+        with_session_lock(self.dir(), || {
+            if crate::redact::redaction_pending(self.dir()) {
+                return Err(CoreError::Other(format!(
+                    "an unfinished redaction exists; run `screendoc recover {}` first",
+                    self.id
+                )));
+            }
+            if self.encrypted {
+                self.append_encrypted(
+                    &self.events_path(),
+                    crate::encryption::FileKind::Events,
+                    &line,
+                )?;
+            } else {
+                let mut f =
+                    fs::OpenOptions::new().create(true).append(true).open(self.events_path())?;
+                writeln!(f, "{line}")?;
+            }
+            Ok(())
+        })
     }
 
     /// Append a marker record to the marker log (used by shell hooks),
@@ -505,18 +519,26 @@ impl Session {
     pub fn append_marker_record(&self, rec: &MarkerRecord) -> Result<()> {
         use std::io::Write as _;
         let line = serde_json::to_string(rec)?;
-        if self.encrypted {
-            self.append_encrypted(
-                &self.markers_path(),
-                crate::encryption::FileKind::Markers,
-                &line,
-            )?;
-        } else {
-            let mut f =
-                fs::OpenOptions::new().create(true).append(true).open(self.markers_path())?;
-            writeln!(f, "{line}")?;
-        }
-        Ok(())
+        with_session_lock(self.dir(), || {
+            if crate::redact::redaction_pending(self.dir()) {
+                return Err(CoreError::Other(format!(
+                    "an unfinished redaction exists; run `screendoc recover {}` first",
+                    self.id
+                )));
+            }
+            if self.encrypted {
+                self.append_encrypted(
+                    &self.markers_path(),
+                    crate::encryption::FileKind::Markers,
+                    &line,
+                )?;
+            } else {
+                let mut f =
+                    fs::OpenOptions::new().create(true).append(true).open(self.markers_path())?;
+                writeln!(f, "{line}")?;
+            }
+            Ok(())
+        })
     }
 
     /// Append one line as a record to an encrypted log, creating a fresh
@@ -531,7 +553,7 @@ impl Session {
         kind: crate::encryption::FileKind,
         line: &str,
     ) -> Result<()> {
-        with_session_lock(self.dir(), || self.append_encrypted_locked(path, kind, line))
+        self.append_encrypted_locked(path, kind, line)
     }
 
     /// [`Self::append_encrypted`] with the session lock already held.
@@ -717,6 +739,7 @@ impl Session {
         #[cfg(windows)]
         if !dry_run {
             // Sessions recorded by older versions may carry broad inherited ACLs.
+            let acl_was_bad = sdoc_winacl::verify(self.dir()).is_err();
             sdoc_winacl::restrict(self.dir(), true)?;
             for f in ["events.jsonl", "markers.jsonl", "raw.cast", "meta.json"] {
                 let p = self.dir().join(f);
@@ -726,7 +749,11 @@ impl Session {
             }
             report.files.push(FileRecovery {
                 file: "ACLs".into(),
-                action: RecoveryAction::Untouched,
+                action: if acl_was_bad {
+                    RecoveryAction::Repaired
+                } else {
+                    RecoveryAction::Untouched
+                },
                 detail: "restricted to the current user".into(),
             });
         }
@@ -1115,7 +1142,9 @@ impl Session {
     /// The file is removed and recreated owner-only first, so a rewrite
     /// can never follow a planted symlink or keep loose permissions.
     pub fn write_cast_text(&self, text: &str) -> Result<()> {
-        self.rewrite_text(&self.cast_path(), crate::encryption::FileKind::Cast, text)
+        with_session_lock(self.dir(), || {
+            self.rewrite_text(&self.cast_path(), crate::encryption::FileKind::Cast, text)
+        })
     }
 
     /// Replace the event log with `text` (encrypted at rest when the
@@ -1124,7 +1153,9 @@ impl Session {
     /// The file is removed and recreated owner-only first, so a rewrite
     /// can never follow a planted symlink or keep loose permissions.
     pub fn write_events_text(&self, text: &str) -> Result<()> {
-        self.rewrite_text(&self.events_path(), crate::encryption::FileKind::Events, text)
+        with_session_lock(self.dir(), || {
+            self.rewrite_text(&self.events_path(), crate::encryption::FileKind::Events, text)
+        })
     }
 
     /// Read all events, in log order (decrypted transparently for
@@ -1189,7 +1220,9 @@ impl Session {
     /// The file is removed and recreated owner-only first, so a rewrite
     /// can never follow a planted symlink or keep loose permissions.
     pub fn write_markers_text(&self, text: &str) -> Result<()> {
-        self.rewrite_text(&self.markers_path(), crate::encryption::FileKind::Markers, text)
+        with_session_lock(self.dir(), || {
+            self.rewrite_text(&self.markers_path(), crate::encryption::FileKind::Markers, text)
+        })
     }
 
     /// Replace one content file with `text`, as a fresh v2 log when the
@@ -1304,6 +1337,8 @@ pub enum RecoveryAction {
     Corrupt,
     /// The file does not exist.
     Missing,
+    /// A platform protection (Windows ACL) was repaired.
+    Repaired,
     /// An interrupted redaction transaction was rolled back (or finished).
     RolledBack,
 }
@@ -1318,6 +1353,7 @@ impl std::fmt::Display for RecoveryAction {
             Self::Corrupt => "corrupt",
             Self::Missing => "missing",
             Self::RolledBack => "rolled back",
+            Self::Repaired => "repaired",
         };
         f.write_str(name)
     }
@@ -1362,6 +1398,7 @@ impl RecoveryReport {
                         | RecoveryAction::WouldTruncate
                         | RecoveryAction::WouldChange
                         | RecoveryAction::RolledBack
+                        | RecoveryAction::Repaired
                 )
             })
     }

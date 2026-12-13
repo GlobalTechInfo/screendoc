@@ -1586,17 +1586,14 @@ fn inspect(
     };
 
     // Fail closed: an artifact that could not be inspected means the result
-    // is not clean, whatever the findings say.
+    // is not clean, whatever the findings say. The report is still printed.
     let complete = report.is_complete();
-    if apply && !complete {
-        eprintln!(
-            "inspect: refusing to redact: some artifacts could not be inspected (see the report); fix or remove them first"
-        );
-        return Ok(3);
-    }
+    let mut refused = false;
 
     let mut applied = false;
-    if apply && !report.findings.is_empty() {
+    if apply && !complete {
+        refused = true;
+    } else if apply && !report.findings.is_empty() {
         if !yes {
             print!("Apply redaction with {} rule(s) to {id} (irreversible)? [y/N] ", rules.len());
             std::io::stdout().flush()?;
@@ -1609,6 +1606,15 @@ fn inspect(
         }
         let summary = redact_session_rules(&session, &rules)?;
         applied = true;
+        // Matches in fields redaction does not rewrite remain.
+        let remaining = report.findings.iter().filter(|f| !f.editable).count();
+        if remaining > 0 {
+            println!(
+                "{} {} finding(s) are in structural data that redaction does not rewrite (see the report).",
+                "⚠".yellow().bold(),
+                remaining
+            );
+        }
         if !json {
             println!(
                 "{} masked {} occurrence(s) in {}.",
@@ -1647,7 +1653,7 @@ fn inspect(
             println!("{} no findings.", "✓".green().bold());
         } else if !report.findings.is_empty() {
             println!("{} {} finding(s).", "✗".red().bold(), report.findings.len());
-            if !applied {
+            if !applied && complete {
                 let mut cmd = format!("screendoc inspect {id}");
                 if !secret {
                     cmd.push_str(" --no-secret");
@@ -1666,11 +1672,14 @@ fn inspect(
             println!("  {}", format!("note: {l}").dimmed());
         }
     }
-    if applied || (report.findings.is_empty() && complete) {
+    let uneditable_left = report.findings.iter().filter(|f| !f.editable).count();
+    if applied && uneditable_left == 0 {
         Ok(0)
-    } else if !complete {
+    } else if refused || !complete {
         // Incomplete wins over findings: the scan did not cover everything.
         Ok(3)
+    } else if report.findings.is_empty() {
+        Ok(0)
     } else {
         Ok(1)
     }

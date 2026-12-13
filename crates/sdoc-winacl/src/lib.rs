@@ -55,7 +55,9 @@ mod imp {
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, TOKEN_QUERY,
         TOKEN_USER, TokenUser,
     };
-    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     /// The current user's SID (owned buffer, so it can be used freely).
@@ -243,8 +245,16 @@ mod imp {
                 // SAFETY: the ACE header is valid; only allow ACEs are
                 // inspected and their SID is compared, not dereferenced.
                 let header = unsafe { &*(ace as *const windows_sys::Win32::Security::ACE_HEADER) };
-                if header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8 {
+                // Deny ACEs cannot grant access; any other type (a
+                // conditional allow, an object ACE, ...) is not evaluated
+                // here, so it must be rejected rather than skipped.
+                if header.AceType == ACCESS_DENIED_ACE_TYPE as u8 {
                     continue;
+                }
+                if header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8 {
+                    return Err(std::io::Error::other(
+                        "ACL contains an ACE type that cannot be verified",
+                    ));
                 }
                 let ace = ace as *mut ACCESS_ALLOWED_ACE;
                 // SAFETY: an ACCESS_ALLOWED_ACE starts with its header and SidStart.

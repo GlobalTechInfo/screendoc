@@ -267,6 +267,9 @@ fn long_output_paths() {
 }
 
 /// The tmux capture is private and removed once the recorder shuts down.
+///
+/// Both CLI children share an isolated store, so a developer's recording is
+/// never stopped or deleted.
 #[cfg(unix)]
 #[test]
 fn tmux_capture_is_cleaned_on_stop() {
@@ -275,6 +278,9 @@ fn tmux_capture_is_cleaned_on_stop() {
         eprintln!("SKIP: tmux not installed");
         return;
     }
+    let store = std::env::temp_dir().join(format!("sdoc-tmux-store-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store);
+    let sdoc = env!("CARGO_BIN_EXE_screendoc");
     let name = format!("sdoc-sec-{}", std::process::id());
     let started = std::process::Command::new("tmux")
         .args(["new-session", "-d", "-s", &name, "echo hi; sleep 5"])
@@ -285,28 +291,35 @@ fn tmux_capture_is_cleaned_on_stop() {
         eprintln!("SKIP: cannot start a tmux server");
         return;
     }
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_screendoc"))
+    let mut child = std::process::Command::new(sdoc)
         .args(["record", "--tmux", &format!("{name}:0")])
+        .env("SCREENDOC_DATA_ROOT", &store)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn recorder");
-    std::thread::sleep(std::time::Duration::from_millis(1200));
-    let active = std::fs::read_to_string(sdoc_core::session::data_root().join("current"))
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    // Wait for the recorder to mark its session active.
+    let mut active = String::new();
+    for _ in 0..50 {
+        active =
+            std::fs::read_to_string(store.join("current")).unwrap_or_default().trim().to_string();
+        if !active.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     assert!(!active.is_empty(), "the recorder marked its session active");
-    let stopped = std::process::Command::new(env!("CARGO_BIN_EXE_screendoc"))
+    let stopped = std::process::Command::new(sdoc)
         .args(["stop", "--session", &active])
+        .env("SCREENDOC_DATA_ROOT", &store)
         .status()
         .expect("stop");
     assert!(stopped.success());
     // Shut the recorder down (SIGTERM); its own stop path removes the capture.
     let _ = std::process::Command::new("kill").arg("-TERM").arg(child.id().to_string()).status();
     let _ = child.wait();
-    let raw = sdoc_core::Session::open(&active).unwrap().raw_capture_path();
+    let raw = store.join("sessions").join(&active).join("raw.bin");
     assert!(!raw.exists(), "raw.bin must be removed once the recorder stops");
     let _ = std::process::Command::new("tmux").args(["kill-session", "-t", &name]).status();
-    let _ = std::fs::remove_dir_all(sdoc_core::session::sessions_dir().join(&active));
+    let _ = std::fs::remove_dir_all(&store);
 }
