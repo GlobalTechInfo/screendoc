@@ -57,8 +57,19 @@ fn test_meta() -> Meta {
     }
 }
 
-fn newest() -> Meta {
-    Session::list().unwrap().into_iter().next().expect("a session")
+fn ids() -> std::collections::HashSet<String> {
+    Session::list().unwrap().into_iter().map(|m| m.id).collect()
+}
+
+/// The session created since `before` (polling: the recorder may start slowly).
+fn new_since(before: &std::collections::HashSet<String>) -> Meta {
+    for _ in 0..50 {
+        if let Some(m) = Session::list().unwrap().into_iter().find(|m| !before.contains(&m.id)) {
+            return m;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("no new session appeared");
 }
 
 /// A SIGTERM during recording finalizes in order: exit 130, a readable
@@ -67,19 +78,20 @@ fn newest() -> Meta {
 #[test]
 fn sigterm_during_recording_finalizes() {
     let _g = lock();
+    let before = ids();
     let mut child = Command::new(bin())
         .args(["record", "--size", "40x6", "sleep", "30"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(800));
+    let _ = new_since(&before); // the session exists before the signal
     assert!(
         Command::new("kill").arg("-TERM").arg(child.id().to_string()).status().unwrap().success()
     );
     let st = child.wait().unwrap();
     assert_eq!(st.code(), Some(130), "an interrupted recording exits 130");
-    let m = newest();
+    let m = new_since(&before);
     assert_eq!(m.state(), Lifecycle::Finalized, "a handled signal finalizes");
     let s = Session::open(&m.id).unwrap();
     assert!(s.read_cast_text().is_ok());
@@ -92,16 +104,17 @@ fn sigterm_during_recording_finalizes() {
 #[test]
 fn sigkill_leaves_a_recoverable_session() {
     let _g = lock();
+    let before = ids();
     let mut child = Command::new(bin())
         .args(["record", "--size", "40x6", "sleep", "30"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(800));
+    let _ = new_since(&before);
     child.kill().unwrap();
     child.wait().unwrap();
-    let m = newest();
+    let m = new_since(&before);
     assert_eq!(m.state(), Lifecycle::Recording, "a hard kill leaves it recording");
     // It is discoverable without an id (a crashed recording must not hide).
     assert!(m.state().needs_recovery());
@@ -157,9 +170,10 @@ fn concurrent_bookmarks_are_not_lost() {
 #[test]
 fn duplicate_stop_is_safe() {
     let _g = lock();
+    let before = ids();
     let st = cli(&["record", "--size", "40x6", "echo", "hi"]);
     assert!(st.success());
-    let id = newest().id;
+    let id = new_since(&before).id;
     assert_eq!(code(&["stop", "--session", &id]), 0);
     assert_eq!(code(&["stop", "--session", &id]), 0);
     assert_eq!(code(&["validate", &id]), 0, "the session is still valid");

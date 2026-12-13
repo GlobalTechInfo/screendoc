@@ -99,6 +99,14 @@ pub fn audit_storage() -> Vec<StorageFinding> {
         Ok(_) => {}
     }
     audit_permissions(&root, 0o700, &mut out);
+    #[cfg(windows)]
+    if let Err(e) = sdoc_winacl::verify(&root) {
+        out.push(StorageFinding {
+            path: root.clone(),
+            problem: format!("unsafe ACL ({e})"),
+            fix: "run any screendoc command that writes (it re-applies the ACL)".into(),
+        });
+    }
     let key = crate::encryption::SessionKey::key_path();
     match fs::symlink_metadata(&key) {
         Ok(meta) if meta.file_type().is_symlink() => out.push(StorageFinding {
@@ -111,7 +119,20 @@ pub fn audit_storage() -> Vec<StorageFinding> {
             problem: "key file is not a regular file".into(),
             fix: "remove it and let screendoc recreate the key".into(),
         }),
-        Ok(_) => audit_permissions(&key, 0o600, &mut out),
+        Ok(_) => {
+            audit_permissions(&key, 0o600, &mut out);
+            #[cfg(windows)]
+            if let Err(e) = sdoc_winacl::verify(&key) {
+                out.push(StorageFinding {
+                    path: key.clone(),
+                    problem: format!("unsafe ACL ({e})"),
+                    fix: format!(
+                        "icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:F\"",
+                        key.display()
+                    ),
+                });
+            }
+        }
         Err(_) => {}
     }
     let sessions = sessions_dir();
@@ -124,7 +145,18 @@ pub fn audit_storage() -> Vec<StorageFinding> {
                     problem: "session is a symlink".into(),
                     fix: "sessions must be real directories".into(),
                 }),
-                Ok(meta) if meta.is_dir() => audit_permissions(&path, 0o700, &mut out),
+                Ok(meta) if meta.is_dir() => {
+                    audit_permissions(&path, 0o700, &mut out);
+                    #[cfg(windows)]
+                    if let Err(e) = sdoc_winacl::verify(&path) {
+                        let id = entry.file_name().to_string_lossy().into_owned();
+                        out.push(StorageFinding {
+                            path: path.clone(),
+                            problem: format!("unsafe ACL ({e})"),
+                            fix: format!("screendoc recover {id}"),
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -619,14 +651,17 @@ impl Session {
         }
         // An interrupted redaction transaction is resolved first: roll it
         // back (or finish its cleanup) before the content is judged.
-        if let Some((detail, _)) = crate::redact::rollback_redaction(self, dry_run)? {
+        // The journal is resolved under the session lock: a concurrent
+        // redaction must not be observed half-way.
+        let rollback = if dry_run {
+            crate::redact::rollback_redaction(self, true)?
+        } else {
+            with_session_lock(self.dir(), || crate::redact::rollback_redaction(self, false))?
+        };
+        if let Some((action, detail)) = rollback {
             report.files.push(FileRecovery {
                 file: ".redaction-journal.json".into(),
-                action: if dry_run {
-                    RecoveryAction::WouldChange
-                } else {
-                    RecoveryAction::RolledBack
-                },
+                action: if dry_run { RecoveryAction::WouldChange } else { action },
                 detail,
             });
         }
@@ -672,6 +707,22 @@ impl Session {
                 file: "meta.json".into(),
                 action: RecoveryAction::WouldChange,
                 detail: format!("lifecycle {before} -> {after}"),
+            });
+        }
+        #[cfg(windows)]
+        if !dry_run {
+            // Sessions recorded by older versions may carry broad inherited ACLs.
+            sdoc_winacl::restrict(self.dir(), true)?;
+            for f in ["events.jsonl", "markers.jsonl", "raw.cast", "meta.json"] {
+                let p = self.dir().join(f);
+                if p.exists() {
+                    sdoc_winacl::restrict(&p, false)?;
+                }
+            }
+            report.files.push(FileRecovery {
+                file: "ACLs".into(),
+                action: RecoveryAction::Untouched,
+                detail: "restricted to the current user".into(),
             });
         }
         Ok(report)
@@ -844,15 +895,20 @@ impl Session {
                 out.push(Artifact { name: name.into(), path, kind });
             }
         }
-        // Derived frames: any file under frames/.
-        if let Ok(entries) = fs::read_dir(self.frames_dir()) {
-            for e in entries.flatten() {
-                out.push(Artifact {
-                    name: format!("frames/{}", e.file_name().to_string_lossy()),
-                    path: e.path(),
-                    kind: ArtifactKind::Derived,
-                });
+        // Derived frames: any file under frames/. An unreadable directory is
+        // an error, never an empty-looking artifact list.
+        match fs::read_dir(self.frames_dir()) {
+            Ok(entries) => {
+                for e in entries.flatten() {
+                    out.push(Artifact {
+                        name: format!("frames/{}", e.file_name().to_string_lossy()),
+                        path: e.path(),
+                        kind: ArtifactKind::Derived,
+                    });
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         // Dynamic entries: recovery backups and atomic-write scratch files.
         if let Ok(entries) = fs::read_dir(&self.dir) {
@@ -870,6 +926,20 @@ impl Session {
                         continue;
                     }
                     ArtifactKind::Backup
+                } else if name.starts_with(".redact-") {
+                    // An interrupted redaction's staging area (may hold
+                    // plaintext copies).
+                    if e.path().is_dir() {
+                        for f in fs::read_dir(e.path())?.flatten() {
+                            out.push(Artifact {
+                                name: format!("{name}/{}", f.file_name().to_string_lossy()),
+                                path: f.path(),
+                                kind: ArtifactKind::Temporary,
+                            });
+                        }
+                        continue;
+                    }
+                    ArtifactKind::Temporary
                 } else if name.contains(".tmp-") || name.contains(".rewrite-") {
                     ArtifactKind::Temporary
                 } else {
@@ -885,15 +955,21 @@ impl Session {
     /// Remove derived artifacts (`frames/`): they cannot be proven to match
     /// the sanitized source after redaction. Returns the number removed.
     pub fn invalidate_derived(&self) -> Result<usize> {
-        let mut n = 0;
-        if let Ok(entries) = fs::read_dir(self.frames_dir()) {
-            for e in entries.flatten() {
-                if fs::remove_file(e.path()).is_ok() {
-                    n += 1;
-                }
+        let frames = self.frames_dir();
+        match fs::symlink_metadata(&frames) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            // Never recurse through a symlink or a non-directory.
+            Ok(m) if !m.is_dir() || m.file_type().is_symlink() => {
+                fs::remove_file(&frames)?;
+                return Ok(0);
             }
+            Ok(_) => {}
+            Err(e) => return Err(e.into()),
         }
-        let _ = fs::remove_dir(self.frames_dir());
+        let n = fs::read_dir(&frames)?.flatten().count();
+        // It is screendoc's own derived area: remove it entirely, including
+        // any nested directories a renderer created.
+        fs::remove_dir_all(&frames)?;
         Ok(n)
     }
 
@@ -1280,6 +1356,7 @@ impl RecoveryReport {
                     RecoveryAction::Truncated
                         | RecoveryAction::WouldTruncate
                         | RecoveryAction::WouldChange
+                        | RecoveryAction::RolledBack
                 )
             })
     }
@@ -1327,6 +1404,10 @@ fn restrict_dir(dir: &Path) -> Result<()> {
 /// Same as [`restrict_dir`] without the Unix-specific parts.
 #[cfg(not(unix))]
 fn restrict_dir(dir: &Path) -> Result<()> {
+    // Same guard as on Unix: never create into a symlinked/reparsed dir.
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(CoreError::Other(format!("session directory {} is a symlink", dir.display())));
+    }
     fs::create_dir_all(dir.join("frames"))?;
     sdoc_winacl::restrict(dir, true)?;
     sdoc_winacl::restrict(&dir.join("frames"), true)?;

@@ -1666,8 +1666,8 @@ fn inspect(
     }
     if applied || (report.findings.is_empty() && complete) {
         Ok(0)
-    } else if report.findings.is_empty() {
-        // Nothing found, but not everything was inspected: never "clean".
+    } else if !complete {
+        // Incomplete wins over findings: the scan did not cover everything.
         Ok(3)
     } else {
         Ok(1)

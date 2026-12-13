@@ -6,7 +6,16 @@
 //! cannot assert something says so with an explicit `SKIP:` line instead of
 //! silently passing.
 
+use std::sync::Mutex;
+
 use sdoc_core::{Event, Lifecycle, Meta, Mode, Session};
+
+/// These tests share the real session store; run them one at a time.
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn find_in_path(tool: &str) -> bool {
     let exts: Vec<String> = if cfg!(windows) {
@@ -44,6 +53,7 @@ fn test_meta(title: Option<&str>) -> Meta {
 /// The store and key are owner-only: Unix modes, or a verified Windows ACL.
 #[test]
 fn storage_is_owner_only() {
+    let _g = lock();
     let s = Session::create(&test_meta(None)).expect("create session");
     let key = sdoc_core::SessionKey::load_or_create().expect("key");
 
@@ -77,6 +87,7 @@ fn sdir() -> std::path::PathBuf {
 /// A read with a missing key must fail and must never mint a new key.
 #[test]
 fn reads_never_create_a_key() {
+    let _g = lock();
     let s = Session::create_encrypted(&test_meta(None)).expect("encrypted session");
     let key_path = sdoc_core::SessionKey::key_path();
     let saved = std::fs::read(&key_path).ok();
@@ -99,6 +110,7 @@ fn reads_never_create_a_key() {
 /// A symlinked session directory is never opened, read or cleaned.
 #[test]
 fn symlinked_session_is_not_opened() {
+    let _g = lock();
     let real = Session::create(&test_meta(None)).expect("create");
     let id = real.id().to_string();
     let alias = sdoc_core::session::sessions_dir().join(format!("{id}-link"));
@@ -123,6 +135,7 @@ fn symlinked_session_is_not_opened() {
 /// artifact: content files, metadata, the raw capture, or derived frames.
 #[test]
 fn redaction_leaves_no_plaintext_copy() {
+    let _g = lock();
     let token = format!("AKIA{}", "Q".repeat(16));
     let m = test_meta(Some(&token));
     let s = Session::create(&m).expect("create");
@@ -170,6 +183,7 @@ fn redaction_leaves_no_plaintext_copy() {
 /// Safe Share fails closed when an artifact cannot be inspected.
 #[test]
 fn safe_share_fails_closed() {
+    let _g = lock();
     let s = Session::create(&test_meta(None)).expect("create");
     std::fs::create_dir_all(s.frames_dir()).unwrap();
     std::fs::write(s.frames_dir().join("stale.png"), b"png").unwrap();
@@ -181,6 +195,7 @@ fn safe_share_fails_closed() {
 /// A finished session's metadata says so; a crash never looks finalized.
 #[test]
 fn lifecycle_distinguishes_crash_from_finish() {
+    let _g = lock();
     let s = Session::create(&test_meta(None)).expect("create");
     assert_eq!(s.read_meta().unwrap().state(), Lifecycle::Recording, "a fresh session");
     let guard = s.begin_finalize().unwrap();
@@ -193,6 +208,7 @@ fn lifecycle_distinguishes_crash_from_finish() {
 /// Unicode names are handled end to end (title and output directory).
 #[test]
 fn unicode_paths_and_titles() {
+    let _g = lock();
     let s = Session::create(&test_meta(Some("déploiement ✓ 日本語"))).expect("create");
     let out = std::env::temp_dir().join(format!("sdoc-ünicode-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
@@ -217,6 +233,7 @@ fn unicode_paths_and_titles() {
 /// A long output path works where the platform supports it.
 #[test]
 fn long_output_paths() {
+    let _g = lock();
     if cfg!(windows) {
         eprintln!("SKIP: long paths need opt-in Windows configuration");
         return;
@@ -240,25 +257,47 @@ fn long_output_paths() {
     s.remove().unwrap();
 }
 
-/// The tmux capture is private and removed on a clean stop.
+/// The tmux capture is private and removed once the recorder shuts down.
+#[cfg(unix)]
 #[test]
 fn tmux_capture_is_cleaned_on_stop() {
+    let _g = lock();
     if !find_in_path("tmux") {
         eprintln!("SKIP: tmux not installed");
         return;
     }
-    // Covered end-to-end by the tmux e2e tests; here we only assert that no
-    // leftover capture survives in the store after the suite's tmux runs.
-    for meta in Session::list().unwrap() {
-        let s = Session::open(&meta.id).unwrap();
-        let raw = s.raw_capture_path();
-        if raw.exists() {
-            let state = s.read_meta().unwrap().state();
-            assert!(
-                state.needs_recovery(),
-                "{}: a cleanly finalized session left a plaintext capture",
-                meta.id
-            );
-        }
+    let name = format!("sdoc-sec-{}", std::process::id());
+    let started = std::process::Command::new("tmux")
+        .args(["new-session", "-d", "-s", &name, "echo hi; sleep 5"])
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false);
+    if !started {
+        eprintln!("SKIP: cannot start a tmux server");
+        return;
     }
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_screendoc"))
+        .args(["record", "--tmux", &format!("{name}:0")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn recorder");
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let active = std::fs::read_to_string(sdoc_core::session::data_root().join("current"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    assert!(!active.is_empty(), "the recorder marked its session active");
+    let stopped = std::process::Command::new(env!("CARGO_BIN_EXE_screendoc"))
+        .args(["stop", "--session", &active])
+        .status()
+        .expect("stop");
+    assert!(stopped.success());
+    // Shut the recorder down (SIGTERM); its own stop path removes the capture.
+    let _ = std::process::Command::new("kill").arg("-TERM").arg(child.id().to_string()).status();
+    let _ = child.wait();
+    let raw = sdoc_core::Session::open(&active).unwrap().raw_capture_path();
+    assert!(!raw.exists(), "raw.bin must be removed once the recorder stops");
+    let _ = std::process::Command::new("tmux").args(["kill-session", "-t", &name]).status();
+    let _ = std::fs::remove_dir_all(sdoc_core::session::sessions_dir().join(&active));
 }

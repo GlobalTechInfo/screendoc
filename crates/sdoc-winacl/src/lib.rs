@@ -189,6 +189,14 @@ mod imp {
             return Err(std::io::Error::from_raw_os_error(rc as i32));
         }
         let result = (|| {
+            // The owner can always rewrite the DACL, so an ACL is only as
+            // strong as the owner check.
+            // SAFETY: `owner` comes from the security descriptor above and
+            // both SIDs are valid for the duration of the call.
+            let owner_ok = unsafe { EqualSid(owner, user.as_psid()) };
+            if owner_ok == 0 {
+                return Err(std::io::Error::other("owner is not the current user"));
+            }
             if dacl.is_null() {
                 return Err(std::io::Error::other("no DACL: every user has access"));
             }

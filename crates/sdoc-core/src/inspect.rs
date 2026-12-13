@@ -155,6 +155,10 @@ pub fn default_limitations() -> Vec<String> {
 
 /// Scan a session for likely secrets without modifying it.
 pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<InspectReport> {
+    crate::session::with_session_lock(session.dir(), || inspect_locked(session, rules))
+}
+
+fn inspect_locked(session: &Session, rules: &[CompiledRule]) -> Result<InspectReport> {
     let mut findings = Vec::new();
     let mut artifacts: Vec<ArtifactStatus> = Vec::new();
 
@@ -188,8 +192,10 @@ pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<Insp
                 detail: "empty".into(),
             }),
             Ok(bytes)
-                if bytes.starts_with(crate::encryption::MAGIC)
-                    || bytes.starts_with(crate::encryption::MAGIC_V2) =>
+                if session.is_encrypted()
+                    && art.name != "raw.bin"
+                    && (bytes.starts_with(crate::encryption::MAGIC)
+                        || bytes.starts_with(crate::encryption::MAGIC_V2)) =>
             {
                 artifacts.push(ArtifactStatus {
                     file: art.name,
@@ -202,15 +208,16 @@ pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<Insp
                 for (n, line) in text.lines().enumerate() {
                     scan_text(&mut findings, rules, &art.name, "text", n + 1, line);
                 }
-                let hit = findings.len() > before;
+                let hit = findings.len() - before;
                 artifacts.push(ArtifactStatus {
                     file: art.name,
-                    status: if hit {
-                        ArtifactStatusKind::Sanitized
+                    // Read-only: a match is reported, not called sanitized.
+                    status: ArtifactStatusKind::Inspected,
+                    detail: if hit > 0 {
+                        format!("{hit} match(es) found (redaction masks them)")
                     } else {
-                        ArtifactStatusKind::Inspected
+                        "scanned".into()
                     },
-                    detail: if hit { "match(es) found".into() } else { "scanned".into() },
                 });
             }
         }
@@ -239,8 +246,9 @@ pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<Insp
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
             && let Some(obj) = v.as_object()
         {
-            for field in ["command", "title", "reason"] {
-                if let Some(text) = obj.get(field).and_then(|v| v.as_str()) {
+            // Every string field, so a future field is not silently unscanned.
+            for (field, value) in obj {
+                if let Some(text) = value.as_str() {
                     scan_text(&mut findings, rules, "events.jsonl", field, n + 1, text);
                 }
             }
@@ -255,8 +263,8 @@ pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<Insp
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
             && let Some(marker) = v.get("marker").and_then(|m| m.as_object())
         {
-            for field in ["command", "title"] {
-                if let Some(text) = marker.get(field).and_then(|v| v.as_str()) {
+            for (field, value) in marker {
+                if let Some(text) = value.as_str() {
                     scan_text(&mut findings, rules, "markers.jsonl", field, n + 1, text);
                 }
             }
@@ -281,12 +289,12 @@ pub fn inspect_session(session: &Session, rules: &[CompiledRule]) -> Result<Insp
         let hits = findings.iter().filter(|f| f.file == name).count();
         artifacts.push(ArtifactStatus {
             file: name.to_string(),
-            status: if hits > 0 {
-                ArtifactStatusKind::Sanitized
+            status: ArtifactStatusKind::Inspected,
+            detail: if hits > 0 {
+                format!("{hits} match(es) found (redaction masks them)")
             } else {
-                ArtifactStatusKind::Inspected
+                "scanned".into()
             },
-            detail: if hits > 0 { format!("{hits} match(es) found") } else { "scanned".into() },
         });
     }
     artifacts.sort_by(|a, b| a.file.cmp(&b.file));
@@ -513,7 +521,7 @@ mod tests {
         let status =
             |name: &str| report.artifacts.iter().find(|a| a.file == name).map(|a| a.status);
         assert_eq!(status("frames/f.png"), Some(ArtifactStatusKind::Unsupported));
-        assert_eq!(status("raw.bin"), Some(ArtifactStatusKind::Sanitized));
+        assert_eq!(status("raw.bin"), Some(ArtifactStatusKind::Inspected));
         assert!(!report.is_complete(), "an unscannable artifact means incomplete");
         for f in &report.findings {
             assert!(!f.preview.contains("AKIAIOSFODNN7EXAMPLE"), "leak: {}", f.preview);
