@@ -68,8 +68,10 @@ exploit details, and credits the reporter unless they prefer otherwise.
 
 ## Verifying a release artifact
 
-Every release publishes `SHA256SUMS`, per-artifact `.sha256` files, detached
-`.asc` signatures and the `PGP-KEY.asc` public key. Download what you want
+Every release publishes `SHA256SUMS`, per-artifact `.sha256` files and the
+`PGP-KEY.asc` public key; detached `.asc` signatures are published when the
+release was signed (the release workflow signs when its signing key is
+configured). Download what you want
 to verify and check it:
 
 ```sh

@@ -1669,14 +1669,11 @@ fn cli_sweep_covers_the_dispatch() {
     assert_eq!(run_cli(&["screendoc", "doctor", "--json"]), 0);
     assert_eq!(run_cli(&["screendoc", "completions", "bash"]), 0);
 
-    // Config forms (restores the defaults it touches).
-    let before = run_cli(&["screendoc", "config", "get", "fps"]);
-    assert_eq!(before, 0);
-    assert_eq!(run_cli(&["screendoc", "config", "set", "fps", "25"]), 0);
+    // Config: the read-only forms and the rejected values (the round-trip of
+    // every key is covered by the config sweep, which restores the file).
     assert_eq!(run_cli(&["screendoc", "config", "get", "fps"]), 0);
     assert_eq!(run_cli(&["screendoc", "config", "get", "no-such-key"]), 1);
     assert_eq!(run_cli(&["screendoc", "config", "set", "fps", "not-a-number"]), 1);
-    assert_eq!(run_cli(&["screendoc", "config", "set", "fps", "20"]), 0);
     assert_eq!(run_cli(&["screendoc", "config", "show"]), 0);
 
     // Argument and session errors.

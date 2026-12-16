@@ -93,6 +93,11 @@ mod tests {
 
     #[test]
     fn load_returns_defaults_when_no_file() {
+        if Config::path().is_some_and(|p| p.exists()) {
+            // A developer's own config file would legitimately change this.
+            eprintln!("SKIP: a user config file exists");
+            return;
+        }
         let c = Config::load();
         assert_eq!(c, Config::default());
     }

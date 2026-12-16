@@ -38,6 +38,9 @@ mkrepo() {
   chmod +x "$d/scripts/docs-check.sh"
   git -C "$d" add -A
   git -C "$d" commit -qm init
+  # A real (local) origin: the preflight requires one.
+  git init -q --bare "$d-remote"
+  git -C "$d" remote add origin "$d-remote"
   echo "$d"
 }
 
@@ -86,6 +89,9 @@ check "member version mismatch blocks" 1 -- "$PREFLIGHT" 1.2.3 "$d"
 chmod -x "$d/scripts/docs-check.sh"
 check "missing docs checker blocks" 1 -- "$PREFLIGHT" 1.2.3 "$d"
 
-rm -rf "$d"
+git -C "$d" remote remove origin
+check "missing origin blocks" 1 -- "$PREFLIGHT" 1.2.3 "$d"
+
+rm -rf "$d" "$d-remote"
 echo "release preflight: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

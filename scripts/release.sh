@@ -36,5 +36,10 @@ COMMIT="$(git rev-parse HEAD)"
 }
 
 git tag "v${TAG#v}" "$COMMIT"
-git push origin "v${TAG#v}"
+if ! git push origin "v${TAG#v}"; then
+  # Remove the local tag so a retry is not blocked by it.
+  git tag -d "v${TAG#v}" >/dev/null
+  echo "error: pushing the tag failed; the local tag was removed so the release can be retried" >&2
+  exit 1
+fi
 echo "==> pushed v${TAG#v}; the release workflow will build and publish the artifacts"

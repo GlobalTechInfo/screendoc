@@ -66,11 +66,12 @@ grep -q "^## \[$TAG\]" CHANGELOG.md || err "CHANGELOG.md has no [$TAG] entry; wr
 if git rev-parse -q --verify "refs/tags/v$TAG" >/dev/null; then
   err "tag v$TAG already exists locally"
 fi
-if git remote get-url origin >/dev/null 2>&1; then
-  REMOTE="$(git ls-remote --tags origin "refs/tags/v$TAG")" \
-    || err "cannot query origin for tag v$TAG (network?)"
-  [ -z "$REMOTE" ] || err "tag v$TAG already exists on origin"
-fi
+# No origin: the tag could be created locally and only fail at push time,
+# leaving a tag that blocks the retry.
+git remote get-url origin >/dev/null 2>&1 || err "no git remote \`origin\`; the release cannot be pushed"
+REMOTE="$(git ls-remote --tags origin "refs/tags/v$TAG")" \
+  || err "cannot query origin for tag v$TAG (network?)"
+[ -z "$REMOTE" ] || err "tag v$TAG already exists on origin"
 
 # 7. State what is being released.
 echo "==> releasing v$TAG from $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)"
