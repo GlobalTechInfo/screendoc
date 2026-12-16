@@ -1196,7 +1196,10 @@ pub fn search_hits(query: &str, only: Option<&str>) -> Result<Vec<serde_json::Va
                 }
             }
             Err(e) => {
+                // Skip the whole session: its cast is not searched either, so
+                // the note is accurate (the cast stays available via play).
                 eprintln!("{} search: skipping {}: {e}", "⚠".yellow(), m.id);
+                continue;
             }
         }
         // Also scan the raw byte stream (journal sessions have none).

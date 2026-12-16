@@ -23,6 +23,20 @@ check() { # check NAME EXPECTED_EXIT -- command...
   fi
 }
 
+check_msg() { # check_msg NAME EXPECTED_EXIT MESSAGE -- command...
+  local name=$1 expected=$2 msg=$3
+  shift 4
+  local out got
+  out="$("$@" 2>&1 >/dev/null)"
+  got=$?
+  if [ "$got" -eq "$expected" ] && printf '%s' "$out" | grep -qF "$msg"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL  $name (exit $got, want $expected; message '$msg' not in: $out)"
+    fail=$((fail + 1))
+  fi
+}
+
 # A minimal repository in the shape the preflight expects.
 mkrepo() {
   local d
@@ -51,7 +65,7 @@ check "invalid tag rejected" 1 -- "$PREFLIGHT" banana "$d"
 # Isolated from the changelog check: the notes for 9.9.9 exist, the version does not.
 printf '# CHANGELOG\n\n## [1.2.3] - 2026-01-01\n\n## [9.9.9] - 2026-01-02\n' > "$d/CHANGELOG.md"
 git -C "$d" commit -qam "notes for 9.9.9"
-check "version mismatch blocks" 1 -- "$PREFLIGHT" 9.9.9 "$d"
+check_msg "version mismatch blocks" 1 'expected `9.9.9`' -- "$PREFLIGHT" 9.9.9 "$d"
 git -C "$d" checkout -q -- CHANGELOG.md
 check "not a repo rejected" 1 -- "$PREFLIGHT" 1.2.3 "$(mktemp -d)"
 
@@ -84,13 +98,23 @@ mkdir -p "$d/crates/x"
 printf '[package]\nname = "x"\nversion = "0.0.9"\n' > "$d/crates/x/Cargo.toml"
 git -C "$d" add -A
 git -C "$d" commit -qm member
-check "member version mismatch blocks" 1 -- "$PREFLIGHT" 1.2.3 "$d"
+check_msg "member version mismatch blocks" 1 'has version `0.0.9`' -- "$PREFLIGHT" 1.2.3 "$d"
+# Restore it, or the later tests would fail for this reason too.
+rm -rf "$d/crates/x"
+git -C "$d" add -A
+git -C "$d" commit -qm "restore member"
 
+# The checker-mode change must be committed, or the dirty-tree check fires.
 chmod -x "$d/scripts/docs-check.sh"
-check "missing docs checker blocks" 1 -- "$PREFLIGHT" 1.2.3 "$d"
+git -C "$d" add -A
+git -C "$d" commit -qm "non-executable checker"
+check_msg "missing docs checker blocks" 1 'docs-check.sh is missing or not executable' -- "$PREFLIGHT" 1.2.3 "$d"
+chmod +x "$d/scripts/docs-check.sh"
+git -C "$d" add -A
+git -C "$d" commit -qm "restore checker"
 
 git -C "$d" remote remove origin
-check "missing origin blocks" 1 -- "$PREFLIGHT" 1.2.3 "$d"
+check_msg "missing origin blocks" 1 'no git remote' -- "$PREFLIGHT" 1.2.3 "$d"
 
 rm -rf "$d" "$d-remote"
 echo "release preflight: $pass passed, $fail failed"

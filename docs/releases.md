@@ -78,13 +78,18 @@ to verify and check it:
 REL=https://github.com/GlobalTechInfo/screendoc/releases/download/v0.5.2
 ARTIFACT=screendoc-x86_64-unknown-linux-gnu.tar.gz   # any published asset
 curl -fsSLO "$REL/SHA256SUMS"
-curl -fsSLO "$REL/SHA256SUMS.asc"
 curl -fsSLO "$REL/$ARTIFACT"
-curl -fsSLO https://raw.githubusercontent.com/GlobalTechInfo/screendoc/main/PGP-KEY.asc
 sha256sum --ignore-missing -c SHA256SUMS
-gpg --import PGP-KEY.asc          # the published public key
+
+# When the release is signed (SHA256SUMS.asc is published):
+curl -fsSLO "$REL/SHA256SUMS.asc"
+curl -fsSLO https://raw.githubusercontent.com/GlobalTechInfo/screendoc/main/PGP-KEY.asc
+gpg --import PGP-KEY.asc
 gpg --verify SHA256SUMS.asc SHA256SUMS
 ```
+
+An unsigned release (no `.asc` assets) can only be verified by checksum;
+the release notes say when that is the case.
 
 Windows has no `sha256sum` by default: compare with
 `certutil -hashfile <file> SHA256` against the value in `SHA256SUMS`.

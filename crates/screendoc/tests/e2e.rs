@@ -66,8 +66,24 @@ struct SuiteLock {
     _guard: std::sync::MutexGuard<'static, Option<(String, std::time::Instant)>>,
 }
 
+thread_local! {
+    /// Sessions created by this test thread, removed when its lock drops.
+    static CREATED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn track_created(id: &str) {
+    CREATED.with(|c| c.borrow_mut().push(id.to_string()));
+}
+
 impl Drop for SuiteLock {
     fn drop(&mut self) {
+        CREATED.with(|c| {
+            for id in c.borrow_mut().drain(..) {
+                if let Ok(s) = Session::open(&id) {
+                    let _ = s.remove();
+                }
+            }
+        });
         let held = self._guard.as_ref().map(|(_, at)| at.elapsed().as_secs()).unwrap_or(0);
         if held > 15 {
             eprintln!("[suite-lock] holder released after {held}s");
@@ -95,6 +111,7 @@ fn run_and_capture_any(argv: &[&str]) -> (i32, Session) {
         .into_iter()
         .find(|m| !before.contains(&m.id))
         .expect("a new session was created");
+    track_created(&created.id);
     (code, Session::open(&created.id).expect("open created session"))
 }
 
@@ -1242,7 +1259,9 @@ fn cli_sweep_failures_and_prune() {
     let out = std::env::temp_dir().join(format!("sdoc-sweep5-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
 
-    let s = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "corrupt"]);
+    // Both sessions contain the query, so a returned unreadable session is
+    // detectable by its id (not just by text that could never match).
+    let s = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "searchable"]);
     let corrupt_id = s.id().to_string();
 
     std::fs::create_dir_all(&out).unwrap();
@@ -1267,10 +1286,10 @@ fn cli_sweep_failures_and_prune() {
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success(), "search succeeds by skipping the bad session");
             assert!(
-                !stdout.contains(&s.id().to_string()),
-                "the unreadable session must not appear in the results"
+                !stdout.contains(&corrupt_id),
+                "the unreadable session must be skipped, even though it contains the query"
             );
-            assert!(stdout.contains("searchable"), "the readable session is found");
+            assert!(stdout.contains(ok.id()), "the readable session is found");
         }
         std::fs::set_permissions(s.events_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
     }
@@ -1337,16 +1356,6 @@ fn cli_sweep_config_and_reports() {
     assert_eq!(run_cli(&["screendoc", "config", "set", "encrypt", "maybe"]), 1);
     assert_eq!(run_cli(&["screendoc", "config", "set", "no-such-key", "1"]), 1);
     assert_eq!(run_cli(&["screendoc", "config", "set", "speed", "fast"]), 1);
-    // Restore the user's configuration exactly (the sweep used defaults).
-    if let Some(p) = &cfg_path {
-        match &saved_cfg {
-            Some(bytes) => std::fs::write(p, bytes).unwrap(),
-            None => {
-                let _ = std::fs::remove_file(p);
-            }
-        }
-    }
-
     // `status` with an active session, plus a tmux-mode session in the store.
     assert_eq!(run_cli(&["screendoc", "on", "--shell", "bash"]), 0);
     let active = sdoc_core::Session::active_id().expect("active");
@@ -1405,6 +1414,17 @@ fn cli_sweep_config_and_reports() {
     assert_eq!(run_cli(&["screendoc", "search", "findable-term"]), 0);
 
     cleanup(&[id, tmux_sess.id().to_string(), s.id().to_string(), imported]);
+
+    // Restore the user's configuration last: restoring a retention setting
+    // before `off` would apply it to (and delete from) the real store.
+    if let Some(p) = &cfg_path {
+        match &saved_cfg {
+            Some(bytes) => std::fs::write(p, bytes).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&out);
 }
 

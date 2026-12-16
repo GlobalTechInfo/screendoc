@@ -57,7 +57,8 @@ replace installing and exercising the published artifact on real targets.
       are rejected as intended.
 - [ ] `screendoc doctor` is green (or explains its warnings).
 - [ ] Homebrew formula points at the released version (after the backfill PR).
-- [ ] `SHA256SUMS` and signatures verify (see releases.md).
+- [ ] `SHA256SUMS` verifies, and the signatures too when the release was
+      signed (see releases.md).
 - [ ] Expected assets exist for the tag (tarballs, `.deb`/`.rpm`, Windows
       zip, `SHA256SUMS`, signatures, SBOM, attestations).
 
