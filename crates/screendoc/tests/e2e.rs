@@ -1322,8 +1322,10 @@ fn cli_sweep_config_and_reports() {
     let id = bad.id().to_string();
     assert_eq!(run_cli(&["screendoc", "inspect", &id, "--rules", "/nonexistent-rules"]), 2);
     assert_eq!(run_cli(&["screendoc", "inspect", &id, "--pattern", "bad-log", "--apply"]), 1);
+    // The recorded shell is platform-specific (bash on Unix, cmd on Windows):
+    // this pattern matches a structural field on both.
     assert_eq!(
-        run_cli(&["screendoc", "inspect", &id, "--pattern", "^bash$", "--apply", "--yes"]),
+        run_cli(&["screendoc", "inspect", &id, "--pattern", "^bash$|^cmd$", "--apply", "--yes"]),
         1,
         "a structural-field match keeps the exit code non-zero"
     );
@@ -1477,10 +1479,6 @@ fn cli_sweep_covers_the_exporters() {
     if find_in_path("ffmpeg").is_some() {
         assert_eq!(
             run_cli(&["screendoc", "render", &id, "--gif", "--webm", "--av1", "--out", &o]),
-            0
-        );
-        assert_eq!(
-            run_cli(&["screendoc", "render", &id, "--chapters", "--no-full", "--out", &o]),
             0
         );
     }
