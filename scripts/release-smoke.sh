@@ -72,18 +72,27 @@ else
   skip "render gif" "ffmpeg not installed"
 fi
 
-# Encrypted round-trip.
-if "$BIN" record --size 80x24 --encrypt bash -lc 'echo encrypted; exit 0' >/dev/null 2>&1; then
+# Encrypted round-trip: required checks, so nothing here may be skipped - a
+# missing, empty or malformed artifact is a FAIL, not an omission.
+FIXTURE="encrypted-fixture-$$"
+if "$BIN" record --size 80x24 --encrypt bash -lc "echo $FIXTURE; exit 0" >/dev/null 2>&1; then
   EID="$(ls "$STORE/sessions" | tail -n1)"
-  check "encrypted read" "$BIN" play "$EID" --fast
-  check "encrypted validate" "$BIN" validate "$EID"
-  if [ -f "$STORE/sessions/$EID/raw.cast" ]; then
-    if head -c8 "$STORE/sessions/$EID/raw.cast" | grep -q SDOC2ENC; then
-      ok "encrypted at rest" "SDOC2ENC"
-    else
-      bad "encrypted at rest" "plaintext magic"
-    fi
+  CAST="$STORE/sessions/$EID/raw.cast"
+  if [ ! -f "$CAST" ]; then
+    bad "encrypted at rest" "raw.cast is missing"
+  elif [ ! -s "$CAST" ]; then
+    bad "encrypted at rest" "raw.cast is empty"
+  elif [ "$(head -c8 "$CAST")" != "SDOC2ENC" ]; then
+    bad "encrypted at rest" "raw.cast lacks the SDOC2ENC header"
+  else
+    ok "encrypted at rest" "SDOC2ENC"
   fi
+  if READ="$("$BIN" play "$EID" --fast 2>&1)" && printf '%s' "$READ" | grep -q "$FIXTURE"; then
+    ok "encrypted round-trip" "decrypted content matches the fixture"
+  else
+    bad "encrypted round-trip" "the fixture text is missing after decryption"
+  fi
+  check "encrypted validate" "$BIN" validate "$EID"
 else
   bad "record --encrypt" "command failed"
 fi

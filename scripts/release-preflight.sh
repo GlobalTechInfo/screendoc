@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Release preflight: everything that must hold before a tag is created.
+#
+# Usage: scripts/release-preflight.sh <version> [repo-root]
+#
+# `version` may be given with or without a leading `v` (1.2.3 or v1.2.3).
+# Every check is a hard failure: a release must never start from a dirty
+# tree, a version-mismatched tree or an existing tag.
+set -euo pipefail
+
+[ $# -ge 1 ] || { echo "usage: $0 <version> [repo-root]" >&2; exit 2; }
+TAG="${1#v}"
+ROOT="${2:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+
+err() { echo "error: $*" >&2; exit 1; }
+
+# 1. Tag format.
+if ! [[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  err "invalid version \`$TAG\` (expected X.Y.Z)"
+fi
+
+# 2. The root must be the top of a git work tree.
+[ -d "$ROOT" ] || err "no such directory: $ROOT"
+cd "$ROOT"
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || err "$ROOT is not a git repository"
+TOPLEVEL="$(git rev-parse --show-toplevel)"
+[ "$TOPLEVEL" = "$(pwd -P)" ] || err "$ROOT is not the repository root (root is $TOPLEVEL)"
+
+# 3. Clean tree: untracked, staged and unstaged changes all block a release.
+if [ -n "$(git status --porcelain)" ]; then
+  git status --short >&2
+  err "working tree is dirty (untracked, staged or unstaged changes); commit or stash first"
+fi
+
+# 4. Version fields must match the tag.
+[ -f Cargo.toml ] || err "no Cargo.toml in $ROOT"
+WS_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+[ "$WS_VER" = "$TAG" ] || err "Cargo.toml version is \`$WS_VER\`, expected \`$TAG\`"
+for f in crates/*/Cargo.toml; do
+  [ -f "$f" ] || continue
+  if grep -q 'version.workspace = true' "$f"; then
+    continue
+  fi
+  v="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$f" | head -n1)"
+  if [ -n "$v" ] && [ "$v" != "$TAG" ]; then
+    err "$f has version \`$v\`, expected \`$TAG\`"
+  fi
+done
+
+# 5. Release notes must exist.
+grep -q "^## \[$TAG\]" CHANGELOG.md || err "CHANGELOG.md has no [$TAG] entry; write the release notes first"
+
+# 6. The tag must not exist locally or on origin.
+if git rev-parse -q --verify "refs/tags/v$TAG" >/dev/null; then
+  err "tag v$TAG already exists locally"
+fi
+if git remote get-url origin >/dev/null 2>&1; then
+  REMOTE="$(git ls-remote --tags origin "refs/tags/v$TAG")" \
+    || err "cannot query origin for tag v$TAG (network?)"
+  [ -z "$REMOTE" ] || err "tag v$TAG already exists on origin"
+fi
+
+# 7. State what is being released.
+echo "==> releasing v$TAG from $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)"
+
+# 8. Documentation stays consistent (only in the real repository).
+if [ -x scripts/docs-check.sh ]; then
+  ./scripts/docs-check.sh
+fi
+echo "==> preflight OK for v$TAG"
