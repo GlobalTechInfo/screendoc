@@ -740,4 +740,77 @@ mod tests {
     fn unknown_section_is_an_error() {
         assert!(MarkdownSections::parse("summary,bogus").is_err());
     }
+
+    #[test]
+    fn sections_parse_every_name() {
+        let all = MarkdownSections::parse("summary,commands,output,links,stills").unwrap();
+        assert_eq!(all, MarkdownSections::default());
+        let none = MarkdownSections::parse("").unwrap();
+        assert!(none.names().is_empty());
+        assert_eq!(MarkdownSections::parse("stills").unwrap().names(), vec!["stills"]);
+    }
+
+    #[test]
+    fn output_without_chapters_gets_a_preamble_segment() {
+        let s = session_with(
+            &[],
+            "{\"version\":2,\"width\":80,\"height\":24}\n[0.0, \"o\", \"just output\\n\"]\n",
+        );
+        let (md, _, _) = export(&s, &MarkdownOptions::default());
+        assert!(md.contains("## 1. Session output"), "{md}");
+        assert!(md.contains("just output"));
+        s.remove().unwrap();
+    }
+
+    #[test]
+    fn bookmark_only_sessions_keep_their_annotations() {
+        let s = session_with(
+            &[Event::Bookmark { at_ms: 5, title: "note".into() }],
+            "{\"version\":2,\"width\":80,\"height\":24}\n",
+        );
+        let (md, _, _) = export(&s, &MarkdownOptions::default());
+        assert!(md.contains("## 1. Bookmarks"), "{md}");
+        assert!(md.contains("> **Bookmark:** note"));
+        s.remove().unwrap();
+    }
+
+    #[test]
+    fn inline_code_outgrows_backtick_runs() {
+        assert_eq!(inline_code("plain"), "`plain`");
+        let s = inline_code("a ` b `` c");
+        assert!(s.starts_with("```"), "{s}");
+        assert!(s.ends_with("```"), "{s}");
+    }
+
+    #[test]
+    fn a_chapter_and_its_command_share_one_segment() {
+        let s = session_with(
+            &[
+                Event::Command { at_ms: 100, seq: 1, exit_code: 2, command: "false".into() },
+                Event::Chapter {
+                    at_ms: 100,
+                    title: "false".into(),
+                    source: sdoc_core::ChapterSource::Auto,
+                },
+            ],
+            "{\"version\":2,\"width\":80,\"height\":24}\n[0.1, \"o\", \"x\"]\n",
+        );
+        let (md, _, _) = export(&s, &MarkdownOptions::default());
+        assert!(md.contains("\n## 1.") && !md.contains("\n## 2."), "one merged segment: {md}");
+        assert!(md.contains("**Command:** `false`"));
+        assert!(md.contains("exit 2"));
+        s.remove().unwrap();
+    }
+
+    #[test]
+    fn an_unwritable_output_directory_is_an_error() {
+        let s = session_with(&[], "{\"version\":2,\"width\":80,\"height\":24}\n");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let err =
+            render_markdown(&SessionView::load(&s).unwrap(), &MarkdownOptions::default(), &file);
+        assert!(err.is_err());
+        s.remove().unwrap();
+    }
 }

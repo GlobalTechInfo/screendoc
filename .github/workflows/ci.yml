@@ -252,8 +252,10 @@ jobs:
         run: cargo install cargo-llvm-cov --locked
       - name: Install ffmpeg (linux)
         run: sudo apt-get install -y ffmpeg
-      - name: Measure coverage (fail under 70% lines)
-        run: cargo llvm-cov --workspace --fail-under-lines 70
+      # Ratchet: the gate sits at the achieved level so it can only go up
+      # (target 98%, see docs/architecture.md). Raise it when coverage rises.
+      - name: Measure coverage (fail under 90% lines)
+        run: cargo llvm-cov --workspace --fail-under-lines 90
 
   udeps:
     runs-on: ubuntu-latest

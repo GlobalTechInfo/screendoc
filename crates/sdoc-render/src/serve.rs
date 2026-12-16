@@ -147,4 +147,61 @@ mod tests {
         let a: SocketAddr = "127.0.0.1:4999".parse().unwrap();
         assert_eq!(player_url(&a), "http://127.0.0.1:4999/");
     }
+
+    /// Every route answers on an ephemeral port (in-process, multi-thread
+    /// runtime so the blocking client cannot starve the server task).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_route_answers() {
+        use sdoc_core::{Event, Meta, Mode};
+        use std::io::{Read as _, Write as _};
+
+        let meta = Meta {
+            id: sdoc_core::session::new_session_id(),
+            lifecycle: None,
+            started_unix_ms: 0,
+            shell: Some("bash".into()),
+            cwd: None,
+            mode: Mode::Wrapper,
+            video: true,
+            pane_target: None,
+            duration_ms: Some(1000),
+            title: Some("served".into()),
+            group: None,
+            event_schema: None,
+            git: None,
+        };
+        let session = Session::create(&meta).expect("create");
+        session
+            .append_event(&Event::Chapter {
+                at_ms: 1,
+                title: "c".into(),
+                source: sdoc_core::ChapterSource::Manual,
+            })
+            .expect("event");
+        session
+            .write_cast_text("{\"version\":2,\"width\":40,\"height\":6}\n[0.0, \"o\", \"hi\"]\n")
+            .expect("cast");
+
+        let player = serve(&session, 0).await.expect("serve on an ephemeral port");
+        let addr = player.addr;
+        let get = |path: &str| -> String {
+            let mut s = std::net::TcpStream::connect(addr).expect("connect");
+            write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .expect("request");
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        };
+        for path in ["/", "/cast", "/events", "/meta", "/xterm.js", "/xterm.css", "/addon-fit.js"] {
+            let resp = get(path);
+            assert!(
+                resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200"),
+                "{path}: {}",
+                &resp[..resp.len().min(80)]
+            );
+        }
+        let missing = get("/no-such-endpoint");
+        assert!(missing.contains("404"), "{}", &missing[..missing.len().min(80)]);
+        session.remove().expect("remove");
+    }
 }

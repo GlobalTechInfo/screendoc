@@ -87,8 +87,14 @@ impl std::fmt::Display for StorageFinding {
 /// permissions or layouts. Returns an empty list when everything is
 /// sound; never mutates anything.
 pub fn audit_storage() -> Vec<StorageFinding> {
+    audit_storage_at(&data_root())
+}
+
+/// [`audit_storage`] for an explicit store root (tests can then use a
+/// synthetic store instead of the user's own).
+pub fn audit_storage_at(root: &Path) -> Vec<StorageFinding> {
     let mut out = Vec::new();
-    let root = data_root();
+    let root = root.to_path_buf();
     match fs::symlink_metadata(&root) {
         Err(_) => return out,
         Ok(meta) if meta.file_type().is_symlink() => out.push(StorageFinding {
@@ -112,7 +118,7 @@ pub fn audit_storage() -> Vec<StorageFinding> {
             fix: "run any screendoc command that writes (it re-applies the ACL)".into(),
         });
     }
-    let key = crate::encryption::SessionKey::key_path();
+    let key = root.join("key");
     match fs::symlink_metadata(&key) {
         Ok(meta) if meta.file_type().is_symlink() => out.push(StorageFinding {
             path: key.clone(),
@@ -140,7 +146,7 @@ pub fn audit_storage() -> Vec<StorageFinding> {
         }
         Err(_) => {}
     }
-    let sessions = sessions_dir();
+    let sessions = root.join("sessions");
     if let Ok(entries) = fs::read_dir(&sessions) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -2067,6 +2073,253 @@ mod tests {
         assert!(report.files.iter().any(|f| f.detail.contains("incomplete")));
         assert_eq!(s.read_meta()?.state(), Lifecycle::Interrupted);
         assert_eq!(s.read_events()?.len(), 1, "the verified content stays readable");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_artifact_inventory_lists_everything() -> Result<()> {
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        fs::write(s.raw_capture_path(), b"capture")?;
+        fs::create_dir_all(s.frames_dir())?;
+        fs::write(s.frames_dir().join("f.png"), b"png")?;
+        let bdir = s.dir().join(".recovery-backup-1");
+        fs::create_dir_all(&bdir)?;
+        fs::write(bdir.join("raw.cast"), b"x")?;
+        fs::write(s.dir().join(".events.jsonl.tmp-1-0-1"), b"x")?;
+        fs::write(s.dir().join(".redaction-journal.json"), b"{}")?;
+        fs::create_dir_all(s.dir().join(".redact-1"))?;
+        fs::write(s.dir().join(".redact-1").join("raw.cast"), b"x")?;
+
+        let names: Vec<String> = s.artifacts()?.into_iter().map(|a| a.name).collect();
+        for expected in [
+            "meta.json",
+            "events.jsonl",
+            "markers.jsonl",
+            "raw.cast",
+            "raw.bin",
+            "frames/f.png",
+            ".recovery-backup-1/raw.cast",
+            ".events.jsonl.tmp-1-0-1",
+            ".redact-1/raw.cast",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "{expected} missing from {names:?}");
+        }
+        // Sorted and deduplicated by name.
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(names, sorted);
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn auxiliary_writes_reject_paths() -> Result<()> {
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        for bad in ["", ".", "..", "a/b", "a\\b"] {
+            assert!(s.write_aux_text(bad, "x").is_err(), "{bad} was accepted");
+        }
+        s.write_aux_text("raw.bin", "ok")?;
+        assert_eq!(fs::read_to_string(s.raw_capture_path())?, "ok");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_actions_have_names() {
+        for a in [
+            RecoveryAction::Untouched,
+            RecoveryAction::Truncated,
+            RecoveryAction::WouldTruncate,
+            RecoveryAction::WouldChange,
+            RecoveryAction::Corrupt,
+            RecoveryAction::Missing,
+            RecoveryAction::RolledBack,
+            RecoveryAction::Repaired,
+        ] {
+            assert!(!a.to_string().is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_directory_symlink_is_refused() -> Result<()> {
+        let m = test_meta();
+        let real = Session::create(&m)?;
+        let alias = sessions_dir().join(format!("{}-alias", m.id));
+        let made = std::os::unix::fs::symlink(real.dir(), &alias);
+        if made.is_err() {
+            real.remove()?;
+            return Ok(());
+        }
+        assert!(Session::open(&format!("{}-alias", m.id)).is_err());
+        fs::remove_file(&alias)?;
+        real.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn storage_audit_reports_unsafe_layouts() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("store");
+        assert!(audit_storage_at(&root).is_empty(), "a missing store is not a finding");
+
+        // Data root: a file and a symlink.
+        fs::write(&root, b"x")?;
+        let f = audit_storage_at(&root);
+        assert!(f.iter().any(|x| x.problem.contains("not a directory")), "{f:?}");
+        fs::remove_file(&root)?;
+        fs::create_dir(&root)?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&root, &link)?;
+        let f = audit_storage_at(&link);
+        assert!(f.iter().any(|x| x.problem.contains("symlink")), "{f:?}");
+
+        // Loose root permissions.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+        let f = audit_storage_at(&root);
+        assert!(f.iter().any(|x| x.problem.contains("permissions 755")), "{f:?}");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+
+        // Key file: a symlink, then a directory, then loose permissions.
+        let key = root.join("key");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &key)?;
+        let f = audit_storage_at(&root);
+        assert!(f.iter().any(|x| x.problem.contains("key file is a symlink")), "{f:?}");
+        fs::remove_file(&key)?;
+        fs::create_dir(&key)?;
+        let f = audit_storage_at(&root);
+        assert!(f.iter().any(|x| x.problem.contains("not a regular file")), "{f:?}");
+        fs::remove_dir(&key)?;
+        fs::write(&key, [1u8; 32])?;
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644))?;
+        let f = audit_storage_at(&root);
+        assert!(f.iter().any(|x| x.problem.contains("permissions 644")), "{f:?}");
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+
+        // A symlinked session entry.
+        let sessions = root.join("sessions");
+        fs::create_dir(&sessions)?;
+        std::os::unix::fs::symlink(&root, sessions.join("fake"))?;
+        let f = audit_storage_at(&root);
+        assert!(f.iter().any(|x| x.problem.contains("session is a symlink")), "{f:?}");
+
+        // Findings render with the fix.
+        let text = format!("{}", f[0]);
+        assert!(
+            text.contains("symlink") && text.contains('('),
+            "problem and fix are shown: {text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_redaction_journal_is_resolved_safely() -> Result<()> {
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        let journal = s.dir().join(".redaction-journal.json");
+        // An invalid staging name is corrupt: nothing is joined or deleted.
+        fs::write(&journal, r#"{"stage":"..","files":[]}"#)?;
+        let rep = s.recover(false, true)?;
+        assert!(rep.files.iter().any(|f| f.action == RecoveryAction::Corrupt));
+        assert!(journal.exists(), "the journal is kept for inspection");
+        assert!(s.dir().exists(), "the session is never deleted");
+        fs::remove_file(&journal)?;
+
+        // Nothing committed: the staging area is rolled back and cleaned.
+        let stage = s.dir().join(".redact-1");
+        fs::create_dir_all(&stage)?;
+        fs::write(
+            &journal,
+            r#"{"stage":".redact-1","files":[{"name":"raw.cast","sha256":"","committed":false}]}"#,
+        )?;
+        let rep = s.recover(false, true)?;
+        assert!(
+            rep.files.iter().any(|f| f.action == RecoveryAction::RolledBack),
+            "{:?}",
+            rep.files
+        );
+        assert!(!journal.exists());
+        assert!(!stage.exists());
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_committed_journal_file_without_its_original_is_kept() -> Result<()> {
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        let journal = s.dir().join(".redaction-journal.json");
+        let stage = s.dir().join(".redact-2");
+        fs::create_dir_all(&stage)?;
+        // Mixed: one file replaced, one not - so a rollback is attempted.
+        fs::write(
+            &journal,
+            r#"{"stage":".redact-2","files":[{"name":"raw.cast","sha256":"deadbeef","committed":true},{"name":"events.jsonl","sha256":"","committed":false}]}"#,
+        )?;
+        let rep = s.recover(false, true)?;
+        assert!(rep.files.iter().any(|f| f.action == RecoveryAction::Corrupt), "{:?}", rep.files);
+        assert!(journal.exists(), "kept: the state cannot be proven");
+        fs::remove_dir_all(&stage)?;
+        fs::remove_file(&journal)?;
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_journal_destination_changed_after_the_crash_is_kept() -> Result<()> {
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        let journal = s.dir().join(".redaction-journal.json");
+        let stage = s.dir().join(".redact-3");
+        fs::create_dir_all(&stage)?;
+        fs::write(stage.join("raw.cast.orig"), b"original")?;
+        // The current raw.cast does not hash to the journal's digest.
+        fs::write(
+            &journal,
+            r#"{"stage":".redact-3","files":[{"name":"raw.cast","sha256":"deadbeef","committed":true},{"name":"events.jsonl","sha256":"","committed":false}]}"#,
+        )?;
+        let rep = s.recover(false, true)?;
+        assert!(rep.files.iter().any(|f| f.action == RecoveryAction::Corrupt), "{:?}", rep.files);
+        assert!(journal.exists());
+        assert_eq!(fs::read(s.cast_path())?, b"", "the newer file is not overwritten");
+        fs::remove_dir_all(&stage)?;
+        fs::remove_file(&journal)?;
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_artifact_is_reported_by_inspection() -> Result<()> {
+        let m = test_meta();
+        let s = Session::create(&m)?;
+        fs::write(s.raw_capture_path(), b"capture")?;
+        let lock = with_session_lock(s.dir(), || {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(s.raw_capture_path(), fs::Permissions::from_mode(0o000))?;
+            }
+            Ok(())
+        });
+        lock?;
+        let report = crate::inspect::inspect_session(&s, &crate::redact::secret_rules())?;
+        #[cfg(unix)]
+        assert!(
+            report.artifacts.iter().any(|a| a.status == crate::inspect::ArtifactStatusKind::Failed),
+            "{:?}",
+            report.artifacts
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(s.raw_capture_path(), fs::Permissions::from_mode(0o600))?;
+        }
         s.remove()?;
         Ok(())
     }

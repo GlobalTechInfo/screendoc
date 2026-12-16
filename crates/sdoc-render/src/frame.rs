@@ -412,7 +412,9 @@ fn base8(i: u8) -> [u8; 3] {
 }
 
 fn level(v: u8) -> u8 {
-    if v == 0 { 0 } else { 135 + (v - 1) * 40 }
+    // The standard xterm 6x6x6 cube: 0, 95, 135, 175, 215, 255. The old
+    // formula overflowed u8 for v = 5 (and was off by 40 below it).
+    if v == 0 { 0 } else { 55 + v * 40 }
 }
 
 /// A single parsed cast event.
@@ -600,5 +602,45 @@ mod tests {
             .filter(|c| !c.is_whitespace())
             .collect();
         assert_eq!(text, "abcdef");
+    }
+
+    #[test]
+    fn every_theme_name_is_known() {
+        for name in ["xterm", "dracula", "nord", "tokyo", "solarized", "unknown"] {
+            let t = ColorTheme::named(name);
+            assert_ne!(t.bg, t.fg, "{name}");
+        }
+        assert_eq!(ColorTheme::named("DRACULA"), ColorTheme::named("dracula"));
+        assert_eq!(ColorTheme::named("nope"), ColorTheme::default());
+    }
+
+    #[test]
+    fn frame_options_default_to_a_usable_terminal() {
+        let o = FrameOptions::default();
+        assert!(o.cols > 0 && o.rows > 0 && o.cell_w > 0 && o.cell_h > 0);
+        assert!(o.overlay);
+    }
+
+    #[test]
+    fn the_256_color_palette_covers_all_ranges() {
+        // Base colors, bright colors, the 6x6x6 cube and the gray ramp.
+        for i in [0u8, 8, 9, 15, 16, 100, 196, 231, 232, 255] {
+            let _ = palette(i);
+        }
+        assert_eq!(level(0), 0);
+        assert_eq!(level(1), 95);
+        assert_eq!(level(5), 255);
+    }
+
+    #[test]
+    fn malformed_cast_lines_are_tolerated() {
+        // Short arrays and blank lines are skipped; JSON errors are reported.
+        let text = "{\"version\":2}\n[0.0,\"o\",\"ok\"]\n[0.2]\n\n";
+        let evs = parse_cast(text).unwrap();
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert!(parse_cast("{\"version\":2}\nnot json\n").is_err());
+        // A zero resize is ignored by the rasterizer's size update.
+        assert_eq!(parse_resize("0x0"), Some((0, 0)));
+        assert_eq!(parse_resize("bogus"), None);
     }
 }

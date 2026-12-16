@@ -436,4 +436,31 @@ mod tests {
         assert!(parse_pane_size("100").is_err());
         assert!(parse_pane_size("100 99999999").is_err()); // overflows u16
     }
+
+    #[test]
+    fn an_empty_target_is_rejected() {
+        if find_in_path("tmux").is_none() {
+            return;
+        }
+        assert!(start(Some(""), false).is_err());
+    }
+
+    #[test]
+    fn an_unknown_target_or_group_is_rejected() {
+        if find_in_path("tmux").is_none() {
+            return;
+        }
+        let name = format!("sdoc-probe-{}", std::process::id());
+        let started = std::process::Command::new("tmux")
+            .args(["new-session", "-d", "-s", &name, "sleep 2"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !started {
+            return;
+        }
+        assert!(start(Some("no-such-pane:99"), false).is_err());
+        assert!(start_group(&format!("no-such-group-{}", std::process::id()), false).is_err());
+        let _ = std::process::Command::new("tmux").args(["kill-session", "-t", &name]).status();
+    }
 }

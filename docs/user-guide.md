@@ -219,6 +219,9 @@ sequences pass through untouched, so the stream stays well-formed.
 Encrypted sessions are decrypted, masked and re-encrypted in place.
 `--json` reports per-field counts and the files inspected.
 
+Redaction refuses a log that does not validate (a corrupt line): run
+`screendoc recover` first.
+
 Regex redaction is best-effort: it cannot guarantee that every secret is
 detected (a secret split across cast events, or one that matches no rule,
 is missed). Rederive any rendered artifacts after redacting.

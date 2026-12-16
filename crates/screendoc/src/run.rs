@@ -635,9 +635,6 @@ fn render(id: Option<&str>, flags: RenderFlags, out: &Path) -> Result<i32> {
         flags.cast = true;
     }
     let exporters = flags.exporters();
-    if exporters.is_empty() && !flags.chapters && !flags.frames {
-        anyhow::bail!("nothing to render");
-    }
     let opts = flags.export_options(out)?;
 
     let report = sdoc_render::export(&session, &exporters, &opts, &cfg)?;

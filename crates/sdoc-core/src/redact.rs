@@ -1562,4 +1562,45 @@ mod tests {
         assert_eq!(token_count(&s), 0);
         s.remove().unwrap();
     }
+
+    #[test]
+    fn git_metadata_is_masked() -> Result<()> {
+        let mut m = meta();
+        m.git = Some(crate::git::GitContext {
+            repo: "TOKEN1234567-repo".into(),
+            branch: "feature/TOKEN1234567".into(),
+            commit: "a".repeat(40),
+            dirty: false,
+        });
+        let s = Session::create(&m)?;
+        redact_session_rules(&s, &token_rules())?;
+        let g = s.read_meta()?.git.expect("git context kept");
+        assert!(!g.repo.contains("TOKEN1234567"), "{}", g.repo);
+        assert!(!g.branch.contains("TOKEN1234567"), "{}", g.branch);
+        assert_eq!(g.commit, "a".repeat(40), "the commit is an identifier, not text");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_corrupt_log_is_refused_not_rewritten() -> Result<()> {
+        let s = session_with_secrets(false);
+        let mut ev = s.read_events_text()?;
+        ev.push_str("garbage line\n");
+        s.write_events_text(&ev)?;
+        // The staged output is validated: redaction never commits a log
+        // that does not parse (run `recover` first).
+        assert!(redact_session_rules(&s, &token_rules()).is_err());
+        assert!(s.read_events_text()?.contains("garbage line"), "left untouched");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_pattern_wrapper_rejects_invalid_regexes() -> Result<()> {
+        let s = session_with_secrets(false);
+        assert!(redact_session(&s, "([bad", "x").is_err());
+        s.remove()?;
+        Ok(())
+    }
 }
