@@ -1477,10 +1477,22 @@ fn cli_sweep_covers_the_exporters() {
     );
     // Video exporters when ffmpeg is available.
     if find_in_path("ffmpeg").is_some() {
-        assert_eq!(
-            run_cli(&["screendoc", "render", &id, "--gif", "--webm", "--av1", "--out", &o]),
-            0
-        );
+        // Assert each codec only where the local ffmpeg has its encoder
+        // (runner builds differ): GIF is always available.
+        let has = |enc: &str| {
+            std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-encoders"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains(enc))
+                .unwrap_or(false)
+        };
+        assert_eq!(run_cli(&["screendoc", "render", &id, "--gif", "--out", &o]), 0);
+        if has("libvpx-vp9") {
+            assert_eq!(run_cli(&["screendoc", "render", &id, "--webm", "--out", &o]), 0);
+        }
+        if has("libaom-av1") {
+            assert_eq!(run_cli(&["screendoc", "render", &id, "--av1", "--out", &o]), 0);
+        }
     }
 
     // Redaction variants.

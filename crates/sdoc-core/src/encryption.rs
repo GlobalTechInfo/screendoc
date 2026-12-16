@@ -161,6 +161,10 @@ impl SessionKey {
         match Self::read_existing(path) {
             Ok(Some(key)) => return Ok(key),
             Ok(None) => {}
+            // Another creator may be between creating the file and setting its
+            // permissions/ACL: fall through to the racing path below, which
+            // waits for the winner, instead of failing on the half-made file.
+            Err(_) if path.exists() => {}
             Err(e) => return Err(e),
         }
         if let Some(parent) = path.parent() {
