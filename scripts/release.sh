@@ -26,9 +26,15 @@ if [ "$DRY" = "1" ]; then
   exit 0
 fi
 
-# Every preflight check must pass before the tag exists.
+# Every preflight check must pass before the tag exists, and the tag pins
+# the exact commit that was validated (HEAD cannot move under us).
+COMMIT="$(git rev-parse HEAD)"
 ./scripts/release-preflight.sh "$TAG"
+[ "$(git rev-parse HEAD)" = "$COMMIT" ] || {
+  echo "error: HEAD changed during preflight; re-run the release" >&2
+  exit 1
+}
 
-git tag "v${TAG#v}"
+git tag "v${TAG#v}" "$COMMIT"
 git push origin "v${TAG#v}"
 echo "==> pushed v${TAG#v}; the release workflow will build and publish the artifacts"

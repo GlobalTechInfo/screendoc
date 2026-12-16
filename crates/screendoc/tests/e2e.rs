@@ -1243,6 +1243,7 @@ fn cli_sweep_failures_and_prune() {
     let _ = std::fs::remove_dir_all(&out);
 
     let s = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "corrupt"]);
+    let corrupt_id = s.id().to_string();
 
     std::fs::create_dir_all(&out).unwrap();
     // A file that claims gzip but is not: the import fails cleanly.
@@ -1255,16 +1256,49 @@ fn cli_sweep_failures_and_prune() {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(s.events_path(), std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(run_cli(&["screendoc", "search", "searchable"]), 0, "a bad session is skipped");
+        if std::fs::read(s.events_path()).is_ok() {
+            // Root can read a 000 file: unreadability cannot be tested here.
+            eprintln!("SKIP: running as a privileged user, cannot make a file unreadable");
+        } else {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_screendoc"))
+                .args(["search", "searchable"])
+                .output()
+                .expect("run search");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "search succeeds by skipping the bad session");
+            assert!(
+                !stdout.contains(&s.id().to_string()),
+                "the unreadable session must not appear in the results"
+            );
+            assert!(stdout.contains("searchable"), "the readable session is found");
+        }
         std::fs::set_permissions(s.events_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    // Destructive prune runs are isolated in their own store, and every
+    // prompt case gets a closed stdin (an interactive run must not hang).
+    let store = std::env::temp_dir().join(format!("sdoc-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store);
+    let child = |args: &[&str]| -> i32 {
+        std::process::Command::new(env!("CARGO_BIN_EXE_screendoc"))
+            .args(args)
+            .env("SCREENDOC_DATA_ROOT", &store)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run screendoc")
+            .code()
+            .unwrap_or(-1)
+    };
+    assert_eq!(child(&["record", "--size", "40x6", "echo", "prunable"]), 0);
     // Interactive prune aborts on EOF (exit 1); --json without --yes refuses.
-    assert_eq!(run_cli(&["screendoc", "prune", "--all"]), 1);
-    assert_eq!(run_cli(&["screendoc", "prune", "--all", "--json"]), 1);
+    assert_eq!(child(&["prune", "--all"]), 1);
+    assert_eq!(child(&["prune", "--all", "--json"]), 1);
     // The JSON form with --yes removes what is left.
-    assert_eq!(run_cli(&["screendoc", "prune", "--all", "--yes", "--json"]), 0);
-    cleanup(&[ok.id().to_string()]);
+    assert_eq!(child(&["prune", "--all", "--yes", "--json"]), 0);
+    let _ = std::fs::remove_dir_all(&store);
+    cleanup(&[ok.id().to_string(), corrupt_id]);
     let _ = std::fs::remove_dir_all(&out);
 }
 
@@ -1277,6 +1311,9 @@ fn cli_sweep_config_and_reports() {
     let out = std::env::temp_dir().join(format!("sdoc-sweep4-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
 
+    // The sweep writes the real user config: restore it exactly afterwards.
+    let cfg_path = dirs::config_dir().map(|c| c.join("screendoc").join("config.toml"));
+    let saved_cfg = cfg_path.as_ref().and_then(|p| std::fs::read(p).ok());
     // Every config key round-trips through get and set.
     for (key, value, restore) in [
         ("fps", "30", "20"),
@@ -1300,12 +1337,23 @@ fn cli_sweep_config_and_reports() {
     assert_eq!(run_cli(&["screendoc", "config", "set", "encrypt", "maybe"]), 1);
     assert_eq!(run_cli(&["screendoc", "config", "set", "no-such-key", "1"]), 1);
     assert_eq!(run_cli(&["screendoc", "config", "set", "speed", "fast"]), 1);
+    // Restore the user's configuration exactly (the sweep used defaults).
+    if let Some(p) = &cfg_path {
+        match &saved_cfg {
+            Some(bytes) => std::fs::write(p, bytes).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
 
     // `status` with an active session, plus a tmux-mode session in the store.
     assert_eq!(run_cli(&["screendoc", "on", "--shell", "bash"]), 0);
+    let active = sdoc_core::Session::active_id().expect("active");
     assert_eq!(run_cli(&["screendoc", "status"]), 0);
     assert_eq!(run_cli(&["screendoc", "status", "--json"]), 0);
     assert_eq!(run_cli(&["screendoc", "off"]), 0);
+    cleanup(&[active]);
     let mut tmux_meta = test_meta(&format!("tmux-mode-{}", std::process::id()), 0);
     tmux_meta.mode = sdoc_core::Mode::Tmux;
     let tmux_sess = sdoc_core::Session::create(&tmux_meta).expect("tmux-mode session");
@@ -1341,14 +1389,22 @@ fn cli_sweep_config_and_reports() {
         "{\"version\":2,\"width\":40,\"height\":6}\n[0.0, \"i\", \"typed\"]\n[0.1, \"r\", \"100x40\"]\n[0.2, \"o\", \"shown\"]\n",
     )
     .unwrap();
+    let before_import: std::collections::HashSet<String> =
+        sdoc_core::Session::list().unwrap().into_iter().map(|m| m.id).collect();
     assert_eq!(run_cli(&["screendoc", "import", cast.to_str().unwrap()]), 0);
+    let imported = sdoc_core::Session::list()
+        .unwrap()
+        .into_iter()
+        .find(|m| !before_import.contains(&m.id))
+        .expect("the imported session")
+        .id;
 
     // Play with a bounded range, and a search that finds text.
     let s = run_and_capture(&["screendoc", "record", "--size", "40x6", "echo", "findable-term"]);
     assert_eq!(run_cli(&["screendoc", "play", s.id(), "--fast", "--to", "0.001"]), 0);
     assert_eq!(run_cli(&["screendoc", "search", "findable-term"]), 0);
 
-    cleanup(&[id, tmux_sess.id().to_string(), s.id().to_string()]);
+    cleanup(&[id, tmux_sess.id().to_string(), s.id().to_string(), imported]);
     let _ = std::fs::remove_dir_all(&out);
 }
 
@@ -1382,6 +1438,7 @@ fn cli_sweep_with_data_and_edge_cases() {
     // Ambient chapter goes to the marker log; `on --encrypt` is exercised.
     assert_eq!(run_cli(&["screendoc", "on", "--shell", "bash", "--encrypt"]), 0);
     let ambient = sdoc_core::Session::active_id().expect("the ambient session is active");
+    // (cleaned up below)
     assert_eq!(run_cli(&["screendoc", "chapter", "while ambient"]), 0);
     assert_eq!(run_cli(&["screendoc", "off"]), 0);
 
@@ -1397,11 +1454,13 @@ fn cli_sweep_with_data_and_edge_cases() {
         "{\"version\":2,\"width\":40,\"height\":6}\n[0.0, \"o\", \"imported\"]\n",
     )
     .unwrap();
+    let before_import: std::collections::HashSet<String> =
+        sdoc_core::Session::list().unwrap().into_iter().map(|m| m.id).collect();
     assert_eq!(run_cli(&["screendoc", "import", cast.to_str().unwrap()]), 0);
     let journal = sdoc_core::Session::list()
         .unwrap()
         .into_iter()
-        .find(|m| m.mode == sdoc_core::Mode::Journal && m.id != id1 && m.id != id2)
+        .find(|m| !before_import.contains(&m.id))
         .expect("the imported session")
         .id;
     assert_eq!(run_cli(&["screendoc", "render", &journal, "--cast", "--out", &o]), 0);
@@ -1546,8 +1605,18 @@ fn cli_sweep_covers_the_exporters() {
         0
     );
 
-    // rm's interactive prompt aborts on EOF (no --yes).
-    assert_eq!(run_cli(&["screendoc", "rm", &id]), 1);
+    // rm's interactive prompt aborts on EOF (no --yes); a child with a
+    // closed stdin so an interactive test run cannot hang.
+    let aborted = std::process::Command::new(env!("CARGO_BIN_EXE_screendoc"))
+        .args(["rm", &id])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run rm")
+        .code()
+        .unwrap_or(-1);
+    assert_eq!(aborted, 1);
     let _ = std::fs::remove_dir_all(&out);
     cleanup(&[id]);
 }
@@ -1558,8 +1627,9 @@ fn cli_sweep_covers_the_exporters() {
 fn cli_sweep_covers_the_dispatch() {
     let _g = lock();
 
-    // Ambient recording + shell hooks.
+    // Ambient recording + shell hooks (the session is cleaned up below).
     assert_eq!(run_cli(&["screendoc", "on", "--shell", "bash"]), 0);
+    let ambient = sdoc_core::Session::active_id().expect("active ambient session");
     for shell in ["bash", "zsh", "fish"] {
         assert_eq!(run_cli(&["screendoc", "hook-script", shell]), 0);
     }
@@ -1585,6 +1655,7 @@ fn cli_sweep_covers_the_dispatch() {
     assert_eq!(run_cli(&["screendoc", "hook-append", "chapter", "--text", "note"]), 0);
     assert_eq!(run_cli(&["screendoc", "hook-append", "bogus"]), 1, "unknown marker kind");
     assert_eq!(run_cli(&["screendoc", "off"]), 0);
+    cleanup(&[ambient]);
 
     // Listing and inspection variants.
     assert_eq!(run_cli(&["screendoc", "list"]), 0);

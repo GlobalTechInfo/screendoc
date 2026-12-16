@@ -22,7 +22,9 @@ script):
 - the encrypted round-trip: the artifact must exist, be non-empty, start
   with the `SDOC2ENC` header, and decrypt to the recorded fixture text
 - tmux workflow: record a pane, `stop` it, and verify the plaintext capture
-  was removed
+  was removed (tmux is required where it is installed; a host without tmux
+  records a `SKIP` as an explicit exception, and a broken tmux server is a
+  `FAIL`)
 
 **Optional** checks report `SKIP` with their reason (e.g. GIF export when
 ffmpeg is absent). Required checks are never skipped.

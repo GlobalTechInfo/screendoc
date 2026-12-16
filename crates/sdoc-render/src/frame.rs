@@ -606,12 +606,17 @@ mod tests {
 
     #[test]
     fn every_theme_name_is_known() {
-        for name in ["xterm", "dracula", "nord", "tokyo", "solarized", "unknown"] {
-            let t = ColorTheme::named(name);
-            assert_ne!(t.bg, t.fg, "{name}");
-        }
+        // Exact values: a fallback for every name would still pass a
+        // "bg != fg" check.
+        assert_eq!(ColorTheme::named("tokyo").bg, [19, 23, 35]);
+        assert_eq!(ColorTheme::named("solarized").fg, [238, 210, 188]);
+        assert_eq!(ColorTheme::named("dracula").bg, [38, 35, 51]);
+        assert_eq!(ColorTheme::named("nord").fg, [214, 212, 209]);
+        assert_ne!(ColorTheme::named("tokyo"), ColorTheme::default());
+        assert_ne!(ColorTheme::named("solarized"), ColorTheme::default());
         assert_eq!(ColorTheme::named("DRACULA"), ColorTheme::named("dracula"));
         assert_eq!(ColorTheme::named("nope"), ColorTheme::default());
+        assert_eq!(ColorTheme::named("xterm"), ColorTheme::default());
     }
 
     #[test]

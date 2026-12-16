@@ -128,7 +128,8 @@ if command -v tmux >/dev/null 2>&1; then
     fi
     tmux kill-session -t "$TMS" 2>/dev/null || true
   else
-    skip "tmux workflow" "cannot start a tmux server"
+    # tmux is installed but broken: that is not an optional capability.
+    bad "tmux workflow" "tmux is installed but a server cannot be started"
   fi
 else
   skip "tmux workflow" "tmux not installed"

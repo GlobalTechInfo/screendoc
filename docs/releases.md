@@ -69,13 +69,16 @@ exploit details, and credits the reporter unless they prefer otherwise.
 ## Verifying a release artifact
 
 Every release publishes `SHA256SUMS`, per-artifact `.sha256` files, detached
-`.asc` signatures and the `PGP-KEY.asc` public key. Download the artifacts
-you want and verify them:
+`.asc` signatures and the `PGP-KEY.asc` public key. Download what you want
+to verify and check it:
 
 ```sh
-curl -fsSLO https://github.com/GlobalTechInfo/screendoc/releases/download/v0.5.2/SHA256SUMS
-curl -fsSLO .../SHA256SUMS.asc
-curl -fsSLO .../screendoc-x86_64-unknown-linux-gnu.tar.gz   # example artifact
+REL=https://github.com/GlobalTechInfo/screendoc/releases/download/v0.5.2
+ARTIFACT=screendoc-x86_64-unknown-linux-gnu.tar.gz   # any published asset
+curl -fsSLO "$REL/SHA256SUMS"
+curl -fsSLO "$REL/SHA256SUMS.asc"
+curl -fsSLO "$REL/$ARTIFACT"
+curl -fsSLO https://raw.githubusercontent.com/GlobalTechInfo/screendoc/main/PGP-KEY.asc
 sha256sum --ignore-missing -c SHA256SUMS
 gpg --import PGP-KEY.asc          # the published public key
 gpg --verify SHA256SUMS.asc SHA256SUMS

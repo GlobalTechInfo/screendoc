@@ -32,6 +32,10 @@ mkrepo() {
   git -C "$d" config user.name t
   printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "1.2.3"\n' > "$d/Cargo.toml"
   printf '# CHANGELOG\n\n## [1.2.3] - 2026-01-01\n\n- initial.\n' > "$d/CHANGELOG.md"
+  # The docs gate is required; a stub keeps these tests about the release checks.
+  mkdir -p "$d/scripts"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$d/scripts/docs-check.sh"
+  chmod +x "$d/scripts/docs-check.sh"
   git -C "$d" add -A
   git -C "$d" commit -qm init
   echo "$d"
@@ -41,7 +45,11 @@ d="$(mkrepo)"
 check "clean tree passes" 0 -- "$PREFLIGHT" 1.2.3 "$d"
 check "leading v accepted" 0 -- "$PREFLIGHT" v1.2.3 "$d"
 check "invalid tag rejected" 1 -- "$PREFLIGHT" banana "$d"
+# Isolated from the changelog check: the notes for 9.9.9 exist, the version does not.
+printf '# CHANGELOG\n\n## [1.2.3] - 2026-01-01\n\n## [9.9.9] - 2026-01-02\n' > "$d/CHANGELOG.md"
+git -C "$d" commit -qam "notes for 9.9.9"
 check "version mismatch blocks" 1 -- "$PREFLIGHT" 9.9.9 "$d"
+git -C "$d" checkout -q -- CHANGELOG.md
 check "not a repo rejected" 1 -- "$PREFLIGHT" 1.2.3 "$(mktemp -d)"
 
 touch "$d/extra.txt"
@@ -65,12 +73,18 @@ git -C "$d" tag -d v1.2.3 >/dev/null
 sed -i 's/## \[1.2.3\]/## [0.0.1]/' "$d/CHANGELOG.md"
 git -C "$d" commit -qam "no release notes"
 check "missing changelog entry blocks" 1 -- "$PREFLIGHT" 1.2.3 "$d"
+# Restore the notes so the member test below cannot pass for this reason.
+sed -i 's/## \[0.0.1\]/## [1.2.3]/' "$d/CHANGELOG.md"
+git -C "$d" commit -qam "restore notes"
 
 mkdir -p "$d/crates/x"
 printf '[package]\nname = "x"\nversion = "0.0.9"\n' > "$d/crates/x/Cargo.toml"
 git -C "$d" add -A
 git -C "$d" commit -qm member
 check "member version mismatch blocks" 1 -- "$PREFLIGHT" 1.2.3 "$d"
+
+chmod -x "$d/scripts/docs-check.sh"
+check "missing docs checker blocks" 1 -- "$PREFLIGHT" 1.2.3 "$d"
 
 rm -rf "$d"
 echo "release preflight: $pass passed, $fail failed"

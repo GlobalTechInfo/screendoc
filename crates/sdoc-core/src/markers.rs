@@ -300,7 +300,13 @@ impl MarkerReader {
     /// plain bytes instead of being silently dropped.
     pub fn flush(&mut self, out: &mut Vec<u8>) {
         match self.state {
-            State::InMarker | State::InMarkerEsc => self.abort_marker(out, 0),
+            // The pending ESC of an incomplete ESC \\ terminator is not in
+            // prefix/payload: emit it too, so no byte is ever lost.
+            State::InMarkerEsc => {
+                self.abort_marker(out, 0);
+                out.push(b'\x1b');
+            }
+            State::InMarker => self.abort_marker(out, 0),
             _ => {
                 out.append(&mut self.prefix);
                 self.state = State::Normal;
@@ -545,8 +551,8 @@ mod tests {
             let (mut clean, marks) = r.feed(input);
             r.flush(&mut clean);
             assert!(marks.is_empty(), "no marker from {input:?}");
-            let text = String::from_utf8_lossy(&clean);
-            assert!(text.contains("\x1b") || !input.is_empty(), "{input:?} lost: {text:?}");
+            // No complete marker: every byte must come back exactly.
+            assert_eq!(clean, input, "bytes lost for {input:?}");
         }
     }
 
@@ -557,7 +563,8 @@ mod tests {
         let (mut clean, marks) = r.feed(big.as_bytes());
         r.flush(&mut clean);
         assert!(marks.is_empty(), "an oversized marker is dropped");
-        assert!(!clean.is_empty(), "its bytes are kept as output");
+        // Its bytes are kept as output: nothing is silently discarded.
+        assert_eq!(clean.len(), big.len(), "the oversized marker must not lose bytes");
     }
 
     #[test]

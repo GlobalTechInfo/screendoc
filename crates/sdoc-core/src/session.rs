@@ -2272,22 +2272,33 @@ mod tests {
     }
 
     #[test]
-    fn a_journal_destination_changed_after_the_crash_is_kept() -> Result<()> {
+    fn a_mixed_journal_without_an_original_is_kept() -> Result<()> {
+        use sha2::Digest as _;
         let m = test_meta();
         let s = Session::create(&m)?;
         let journal = s.dir().join(".redaction-journal.json");
         let stage = s.dir().join(".redact-3");
         fs::create_dir_all(&stage)?;
         fs::write(stage.join("raw.cast.orig"), b"original")?;
-        // The current raw.cast does not hash to the journal's digest.
+        // Mixed state (so a rollback is attempted), both committed files
+        // match their digests, but events.jsonl has no saved original.
+        let digest = |p: &std::path::Path| -> Result<String> {
+            let mut h = sha2::Sha256::new();
+            h.update(fs::read(p)?);
+            Ok(format!("{:x}", h.finalize()))
+        };
+        let cast_digest = digest(&s.cast_path())?;
+        let events_digest = digest(&s.events_path())?;
         fs::write(
             &journal,
-            r#"{"stage":".redact-3","files":[{"name":"raw.cast","sha256":"deadbeef","committed":true},{"name":"events.jsonl","sha256":"","committed":false}]}"#,
+            format!(
+                r#"{{"stage":".redact-3","files":[{{"name":"raw.cast","sha256":"{cast_digest}","committed":true}},{{"name":"events.jsonl","sha256":"{events_digest}","committed":true}},{{"name":"meta.json","sha256":"","committed":false}}]}}"#
+            ),
         )?;
         let rep = s.recover(false, true)?;
         assert!(rep.files.iter().any(|f| f.action == RecoveryAction::Corrupt), "{:?}", rep.files);
-        assert!(journal.exists());
-        assert_eq!(fs::read(s.cast_path())?, b"", "the newer file is not overwritten");
+        assert!(journal.exists(), "kept: the state cannot be proven");
+        assert_eq!(fs::read(s.cast_path())?, b"", "nothing was restored over the current files");
         fs::remove_dir_all(&stage)?;
         fs::remove_file(&journal)?;
         s.remove()?;
