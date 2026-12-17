@@ -23,7 +23,7 @@
 pub const SUPPORTED: bool = cfg!(windows);
 
 #[cfg(not(windows))]
-mod imp {
+mod acl {
     use std::path::Path;
 
     /// No-op on non-Windows platforms.
@@ -38,7 +38,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-mod imp {
+mod acl {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
@@ -277,11 +277,125 @@ mod imp {
     }
 }
 
-pub use imp::{restrict, verify};
+pub use acl::{restrict, verify};
+
+/// An exclusive advisory lock on an open file.
+///
+/// Released on drop, and by the operating system when the process dies - so
+/// a crashed holder never leaves a stale lock behind. Advisory: it excludes
+/// other screendoc processes, not arbitrary programs.
+#[derive(Debug)]
+pub struct FileLock {
+    file: std::fs::File,
+}
+
+impl FileLock {
+    /// The locked file (for writing owner/debug information while held).
+    pub fn file(&self) -> &std::fs::File {
+        &self.file
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        imp::unlock(&self.file);
+    }
+}
+
+/// Try to take an exclusive advisory lock without blocking.
+///
+/// `Ok(Some(lock))` on success, `Ok(None)` when another process holds it.
+pub fn try_lock(file: &std::fs::File) -> std::io::Result<Option<FileLock>> {
+    if imp::try_lock(file)? { Ok(Some(FileLock { file: file.try_clone()? })) } else { Ok(None) }
+}
+
+#[cfg(not(windows))]
+mod lock_impl {
+    use std::os::fd::AsRawFd;
+
+    /// Try an exclusive `flock` without blocking.
+    pub fn try_lock(file: &std::fs::File) -> std::io::Result<bool> {
+        // SAFETY: `file` is open for the duration of the call; flock only
+        // takes its descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Ok(false);
+        }
+        Err(err)
+    }
+
+    /// Release the lock (also done by the OS on close/exit).
+    pub fn unlock(file: &std::fs::File) {
+        // SAFETY: `file` is open for the duration of the call.
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod lock_impl {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    /// Try an exclusive `LockFileEx` without blocking.
+    pub fn try_lock(file: &std::fs::File) -> std::io::Result<bool> {
+        let mut ov = OVERLAPPED::default();
+        // SAFETY: the handle is a valid open file handle; `ov` outlives the
+        // call and the lock covers the whole file.
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as _,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut ov,
+            )
+        };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        // ERROR_LOCK_VIOLATION: another holder.
+        if err.raw_os_error() == Some(33) {
+            return Ok(false);
+        }
+        Err(err)
+    }
+
+    /// Release the lock (also done by the OS on close/exit).
+    pub fn unlock(file: &std::fs::File) {
+        let mut ov = OVERLAPPED::default();
+        // SAFETY: the handle is valid; unlocking the same full range.
+        unsafe {
+            UnlockFileEx(file.as_raw_handle() as _, 0, u32::MAX, u32::MAX, &mut ov);
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod lock_impl {
+    /// No advisory lock on this platform (best effort).
+    pub fn try_lock(_file: &std::fs::File) -> std::io::Result<bool> {
+        Ok(true)
+    }
+    /// Nothing to release.
+    pub fn unlock(_file: &std::fs::File) {}
+}
+
+use lock_impl as imp;
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::imp::{well_known_sid, wide};
+    use super::acl::{well_known_sid, wide};
     use super::{restrict, verify};
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
