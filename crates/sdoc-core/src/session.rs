@@ -932,26 +932,10 @@ impl Session {
                 out.push(Artifact { name: name.into(), path, kind });
             }
         }
-        // The session lock: a directory with an owner file in current
-        // releases, a plain file from older ones.
-        let lock = self.dir.join(".session.lock");
-        match fs::symlink_metadata(&lock) {
-            Ok(m) if m.is_dir() => {
-                for e in fs::read_dir(&lock)?.flatten() {
-                    out.push(Artifact {
-                        name: format!(".session.lock/{}", e.file_name().to_string_lossy()),
-                        path: e.path(),
-                        kind: ArtifactKind::Temporary,
-                    });
-                }
-            }
-            Ok(_) => out.push(Artifact {
-                name: ".session.lock".into(),
-                path: lock,
-                kind: ArtifactKind::Temporary,
-            }),
-            Err(_) => {}
-        }
+        // The session lock is not a data artifact (an empty advisory lock
+        // file, held by this very process during inspection - on Windows a
+        // second handle cannot read a locked range), so it is not listed.
+
         // Derived frames: any file under frames/. An unreadable directory is
         // an error, never an empty-looking artifact list.
         match fs::read_dir(self.frames_dir()) {
