@@ -189,6 +189,17 @@ jobs:
         run: for f in scripts/*.sh examples/*.sh examples/ci/*.sh; do bash -n "$f"; done
       - name: release preflight tests (dirty tree, version, tags)
         run: ./scripts/release-tests.sh
+      - name: the Homebrew formula is not older than main
+        run: |
+          git fetch --depth 1 origin main
+          PR_V=$(sed -n 's/^ *version "\(.*\)".*/\1/p' packaging/homebrew/screendoc.rb | head -n1)
+          MAIN_V=$(git show origin/main:packaging/homebrew/screendoc.rb 2>/dev/null |
+            sed -n 's/^ *version "\(.*\)".*/\1/p' | head -n1 || true)
+          if [ -n "$MAIN_V" ] && ./scripts/formula-guard.sh "$MAIN_V" "$PR_V"; then
+            echo "error: the formula in this tree ($PR_V) is older than main ($MAIN_V)" >&2
+            exit 1
+          fi
+          echo "formula $PR_V vs main ${MAIN_V:-none}: ok"
 
   script-analysis-windows:
     runs-on: windows-latest

@@ -461,6 +461,30 @@ jobs:
              '    system "#{bin}/screendoc", "--version"' \
              '  end' \
              'end' > /tmp/formula.rb
+           # A delayed/rerun backfill for an older tag must not downgrade main.
+           # A failed lookup is an error (never an implicit "no version").
+           FORMULA_URL="repos/${GITHUB_REPOSITORY}/contents/packaging/homebrew/screendoc.rb?ref=main"
+           if FORMULA_JSON=$(gh api --jq '.content // empty' "$FORMULA_URL" 2>/tmp/formula.err); then
+             MAIN_VERSION=$(printf '%s' "$FORMULA_JSON" | tr -d '\n' | base64 -d \
+               | sed -n 's/^ *version "\(.*\)".*/\1/p' | head -n1)
+             [ -n "$MAIN_VERSION" ] || { echo "error: cannot parse the formula version on main" >&2; exit 1; }
+             if ! ./scripts/formula-guard.sh "$VERSION" "$MAIN_VERSION"; then
+               echo "Formula on main is already at v${MAIN_VERSION} (not older than ${TAG}); skipping the stale backfill."
+               # Never leave an open PR that would downgrade it.
+               STALE_PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "chore/homebrew-formula-${TAG}" \
+                 --state open --json number -q '.[0].number // empty' 2>/dev/null || true)
+               if [ -n "$STALE_PR" ]; then
+                 gh pr close "$STALE_PR" --repo "$GITHUB_REPOSITORY" \
+                   --comment "Superseded: main is already at v${MAIN_VERSION}." || true
+               fi
+               exit 0
+             fi
+           elif grep -q '404' /tmp/formula.err; then
+             echo "No formula on main yet; proceeding."
+           else
+             echo "error: cannot read the formula on main: $(cat /tmp/formula.err)" >&2
+             exit 1
+           fi
            CURRENT_SHA=$(gh api --jq '.sha // empty' \
              "repos/${GITHUB_REPOSITORY}/contents/packaging/homebrew/screendoc.rb?ref=main" || true)
            CURRENT_B64=$(gh api --jq '.content // empty' \
