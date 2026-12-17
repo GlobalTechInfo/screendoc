@@ -103,6 +103,7 @@ must remain readable by old code (unknown fields/events tolerated).
 | fuzz (nightly) | `cargo +nightly fuzz run marker\|cast\|redact\|enc` |
 | benchmarks | `cargo bench -p sdoc-core` / `-p sdoc-render` |
 | memory sweep | `scripts/valgrind-check.sh` |
+| coverage | `cargo llvm-cov --workspace --summary-only` (CI gate is a ratchet; the target is 98% lines) |
 | licenses | `scripts/license-audit.sh` |
 | release | tag `v*` → `.github/workflows/release.yml` |
 
@@ -118,6 +119,15 @@ CodeQL and gitleaks run in separate workflows.
   (MSVC, native shell or WSL), Termux (Android aarch64).
 - ffmpeg is optional (video only), bash is required on Unix, tmux is
   optional.
+
+## Coverage
+
+Line coverage is measured with `cargo llvm-cov` and gated in CI as a
+ratchet: the gate sits just below the achieved level, so it can only go
+up. The target is 98% lines. Current weak spots are the large CLI
+dispatch (`screendoc/src/run.rs`), tmux/ambient/serve recorders and the
+error paths of the storage and encryption modules, so new tests should
+prefer those. The gate is never raised above the measured value.
 
 ## Contributing
 

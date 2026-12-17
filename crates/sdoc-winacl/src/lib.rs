@@ -114,7 +114,7 @@ mod imp {
     }
 
     /// A well-known SID (e.g. `S-1-5-32-544`) as owned bytes.
-    fn well_known_sid(s: &str) -> Option<Vec<u8>> {
+    pub(super) fn well_known_sid(s: &str) -> Option<Vec<u8>> {
         use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
         let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
         let mut psid: PSID = null_mut();
@@ -136,7 +136,7 @@ mod imp {
     }
 
     /// A NUL-terminated UTF-16 path.
-    fn wide(path: &Path) -> Vec<u16> {
+    pub(super) fn wide(path: &Path) -> Vec<u16> {
         OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect()
     }
 
@@ -281,7 +281,15 @@ pub use imp::{restrict, verify};
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::*;
+    use super::imp::{well_known_sid, wide};
+    use super::{restrict, verify};
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
+        SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
+        TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSID};
 
     fn temp() -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -291,6 +299,82 @@ mod tests {
         ));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// Merge an allow ACE for `sid` into the file's DACL (native, no external
+    /// tool), so the rejection test is deterministic on every runner.
+    fn grant(path: &std::path::Path, sid: &str) {
+        let sid = well_known_sid(sid).expect("well-known SID");
+        let wpath = wide(path);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSID = std::ptr::null_mut();
+        // SAFETY: valid out-pointers; the descriptor is freed below.
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                wpath.as_ptr().cast_mut(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(rc, ERROR_SUCCESS, "read DACL");
+        let ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: windows_sys::Win32::Foundation::GENERIC_READ,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: sid.as_ptr().cast_mut().cast(),
+            },
+        };
+        let mut new_acl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: one initialized entry whose trustee points at `sid`.
+        let rc = unsafe { SetEntriesInAclW(1, &ea, dacl, &mut new_acl) };
+        assert_eq!(rc, ERROR_SUCCESS, "merge ACE");
+        // SAFETY: NUL-terminated path and a valid ACL.
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                wpath.as_ptr().cast_mut(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                new_acl,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, ERROR_SUCCESS, "write DACL");
+        // SAFETY: both were allocated by the APIs above.
+        unsafe {
+            LocalFree(new_acl.cast());
+            LocalFree(sd);
+        }
+    }
+
+    /// Replace the DACL with none at all (grants everyone full access).
+    fn remove_dacl(path: &std::path::Path) {
+        let wpath = wide(path);
+        // SAFETY: NUL-terminated path; a null ACL is the documented "no
+        // protection" value.
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                wpath.as_ptr().cast_mut(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, ERROR_SUCCESS, "remove DACL");
     }
 
     #[test]
@@ -306,44 +390,29 @@ mod tests {
     }
 
     #[test]
-    fn an_inheriting_file_does_not_verify_until_restricted() {
+    fn an_extra_allowed_sid_is_rejected_then_restricted_again() {
         let dir = temp();
-        // The temp dir's ACL is inherited from %TEMP% (often grants Users).
-        let f = dir.join("plain.txt");
+        let f = dir.join("key");
         std::fs::write(&f, b"x").unwrap();
-        // Either it already fails, or restrict() must make it pass.
-        restrict(&f, false).unwrap();
-        verify(&f).unwrap();
+        restrict(&f, false).expect("restrict");
+        verify(&f).expect("restricted");
+        grant(&f, "S-1-1-0"); // Everyone
+        assert!(verify(&f).is_err(), "an extra allowed SID must be rejected");
+        restrict(&f, false).expect("restrict again");
+        verify(&f).expect("restrict restores the expected ACL");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn other_grants_are_detected() {
+    fn a_null_dacl_is_rejected() {
         let dir = temp();
-        let f = dir.join("unrestricted.txt");
+        let f = dir.join("key");
         std::fs::write(&f, b"x").unwrap();
-        // A file created in the profile inherits ACEs for SYSTEM /
-        // Administrators (often more): that must not pass as owner-only.
-        match verify(&f) {
-            Ok(()) => eprintln!("SKIP: the inherited ACL is already user-only"),
-            Err(_) => {
-                restrict(&f, false).unwrap();
-                verify(&f).expect("after restriction the ACL is user-only");
-            }
-        }
-        // Best effort with icacls: proves a *named* other principal is caught
-        // (the runner may refuse it, which is reported, not failed).
-        match std::process::Command::new("icacls").arg(&f).args(["/grant", "*S-1-1-0:(R)"]).output()
-        {
-            Ok(out) if out.status.success() => {
-                assert!(verify(&f).is_err(), "a DACL granting Everyone must be rejected");
-            }
-            Ok(out) => eprintln!(
-                "SKIP: icacls refused the grant: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-            Err(e) => eprintln!("SKIP: icacls not runnable ({e})"),
-        }
+        restrict(&f, false).expect("restrict");
+        remove_dacl(&f);
+        assert!(verify(&f).is_err(), "no DACL means everyone has access");
+        restrict(&f, false).expect("restrict again");
+        verify(&f).expect("restored");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

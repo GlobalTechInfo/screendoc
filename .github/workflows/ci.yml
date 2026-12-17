@@ -187,6 +187,8 @@ jobs:
         run: shellcheck -S warning scripts/*.sh examples/*.sh examples/ci/*.sh
       - name: bash syntax check
         run: for f in scripts/*.sh examples/*.sh examples/ci/*.sh; do bash -n "$f"; done
+      - name: release preflight tests (dirty tree, version, tags)
+        run: ./scripts/release-tests.sh
 
   script-analysis-windows:
     runs-on: windows-latest
@@ -252,8 +254,10 @@ jobs:
         run: cargo install cargo-llvm-cov --locked
       - name: Install ffmpeg (linux)
         run: sudo apt-get install -y ffmpeg
-      - name: Measure coverage (fail under 70% lines)
-        run: cargo llvm-cov --workspace --fail-under-lines 70
+      # Ratchet: the gate sits at the achieved level so it can only go up
+      # (target 98%, see docs/architecture.md). Raise it when coverage rises.
+      - name: Measure coverage (fail under 90% lines)
+        run: cargo llvm-cov --workspace --fail-under-lines 90
 
   udeps:
     runs-on: ubuntu-latest
@@ -290,6 +294,8 @@ jobs:
         run: sudo apt-get install -y tmux ffmpeg curl
       - name: Run all examples
         run: ./examples/run-all.sh
+      - name: Release smoke test (isolated store, fail-closed encryption checks)
+        run: PATH="$PWD/target/release:$PATH" ./scripts/release-smoke.sh
 
   bench:
     runs-on: ubuntu-latest

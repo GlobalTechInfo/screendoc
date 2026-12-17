@@ -18,7 +18,7 @@ Each entry covers:
 
 ## Versioning
 
-- Versions are SemVer (`v0.5.0`); while the project is `0.x`, a minor bump
+- Versions are SemVer (`v0.5.2`); while the project is `0.x`, a minor bump
   may contain breaking CLI changes (always listed in the changelog).
 - The public session format has its own version (`event_schema` in
   `meta.json`, documented in [event-schema.md](event-schema.md)) that is
@@ -65,6 +65,40 @@ Each entry covers:
 Security issues are disclosed privately first ([SECURITY.md](https://github.com/GlobalTechInfo/screendoc/blob/main/SECURITY.md)).
 A security release describes impact and remediation without publishing
 exploit details, and credits the reporter unless they prefer otherwise.
+
+## Verifying a release artifact
+
+Every release publishes `SHA256SUMS`, per-artifact `.sha256` files and the
+`PGP-KEY.asc` public key; detached `.asc` signatures are published when the
+release was signed (the release workflow signs when its signing key is
+configured). Download what you want
+to verify and check it:
+
+```sh
+REL=https://github.com/GlobalTechInfo/screendoc/releases/download/v0.5.2
+ARTIFACT=screendoc-x86_64-unknown-linux-gnu.tar.gz   # any published asset
+curl -fsSLO "$REL/SHA256SUMS"
+curl -fsSLO "$REL/$ARTIFACT"
+sha256sum --ignore-missing -c SHA256SUMS
+
+# When the release is signed (SHA256SUMS.asc is published):
+curl -fsSLO "$REL/SHA256SUMS.asc"
+curl -fsSLO https://raw.githubusercontent.com/GlobalTechInfo/screendoc/main/PGP-KEY.asc
+gpg --import PGP-KEY.asc
+gpg --verify SHA256SUMS.asc SHA256SUMS
+```
+
+An unsigned release (no `.asc` assets) can only be verified by checksum;
+the release notes say when that is the case.
+
+Windows has no `sha256sum` by default: compare with
+`certutil -hashfile <file> SHA256` against the value in `SHA256SUMS`.
+
+The **Homebrew formula backfill** is automated by the release workflow, but
+in this repository the Actions bot is blocked from opening pull requests: the
+workflow pushes the `chore/homebrew-formula-v<version>` branch and a
+maintainer must open and merge that PR (the formula on main is intentionally
+one release behind).
 
 ## Release checklist (maintainers)
 

@@ -635,9 +635,6 @@ fn render(id: Option<&str>, flags: RenderFlags, out: &Path) -> Result<i32> {
         flags.cast = true;
     }
     let exporters = flags.exporters();
-    if exporters.is_empty() && !flags.chapters && !flags.frames {
-        anyhow::bail!("nothing to render");
-    }
     let opts = flags.export_options(out)?;
 
     let report = sdoc_render::export(&session, &exporters, &opts, &cfg)?;
@@ -1199,7 +1196,10 @@ pub fn search_hits(query: &str, only: Option<&str>) -> Result<Vec<serde_json::Va
                 }
             }
             Err(e) => {
+                // Skip the whole session: its cast is not searched either, so
+                // the note is accurate (the cast stays available via play).
                 eprintln!("{} search: skipping {}: {e}", "⚠".yellow(), m.id);
+                continue;
             }
         }
         // Also scan the raw byte stream (journal sessions have none).

@@ -300,7 +300,13 @@ impl MarkerReader {
     /// plain bytes instead of being silently dropped.
     pub fn flush(&mut self, out: &mut Vec<u8>) {
         match self.state {
-            State::InMarker | State::InMarkerEsc => self.abort_marker(out, 0),
+            // The pending ESC of an incomplete ESC \\ terminator is not in
+            // prefix/payload: emit it too, so no byte is ever lost.
+            State::InMarkerEsc => {
+                self.abort_marker(out, 0);
+                out.push(b'\x1b');
+            }
+            State::InMarker => self.abort_marker(out, 0),
             _ => {
                 out.append(&mut self.prefix);
                 self.state = State::Normal;
@@ -526,5 +532,77 @@ mod tests {
         let (out, markers) = r.feed(b"a\x07b");
         assert_eq!(out, b"a\x07b");
         assert!(markers.is_empty());
+    }
+
+    #[test]
+    fn partial_marker_sequences_are_flushed_as_text() {
+        // A cut-off prefix, a cut-off marker and an oversized payload all
+        // come back as plain bytes on flush, and never lose data.
+        for input in [
+            b"\x1b".as_slice(),
+            b"\x1b]".as_slice(),
+            b"\x1b]9".as_slice(),
+            b"\x1b]90".as_slice(),
+            b"\x1b]90;".as_slice(),
+            b"\x1b]90;cmd;1;0;tail-without-bel".as_slice(),
+            b"\x1b]90;ch;x\x1b".as_slice(),
+        ] {
+            let mut r = MarkerReader::new();
+            let (mut clean, marks) = r.feed(input);
+            r.flush(&mut clean);
+            assert!(marks.is_empty(), "no marker from {input:?}");
+            // No complete marker: every byte must come back exactly.
+            assert_eq!(clean, input, "bytes lost for {input:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_marker_payload_is_aborted_not_buffered() {
+        let mut r = MarkerReader::new();
+        let big = format!("\x1b]90;ch;{}\x07", "A".repeat(MAX_MARKER_PAYLOAD + 100));
+        let (mut clean, marks) = r.feed(big.as_bytes());
+        r.flush(&mut clean);
+        assert!(marks.is_empty(), "an oversized marker is dropped");
+        // Its bytes are kept as output: nothing is silently discarded.
+        assert_eq!(clean.len(), big.len(), "the oversized marker must not lose bytes");
+    }
+
+    #[test]
+    fn esc_backslash_terminates_a_marker() {
+        let mut r = MarkerReader::new();
+        let (_c, marks) = r.feed(b"a\x1b]90;ch;t\x1b\\b");
+        assert_eq!(marks, vec![Marker::Chapter { title: "t".into() }]);
+    }
+
+    #[test]
+    fn merge_pairs_start_end_and_flushes_unfinished() {
+        use crate::markers::{MarkerRecord, merge_markers};
+        let recs = vec![
+            MarkerRecord {
+                ts_unix_ms: 100,
+                marker: Marker::CmdStart { seq: 1, command: "ls".into() },
+            },
+            MarkerRecord { ts_unix_ms: 150, marker: Marker::CmdEnd { seq: 1, exit_code: 0 } },
+            // an end with no start
+            MarkerRecord { ts_unix_ms: 160, marker: Marker::CmdEnd { seq: 9, exit_code: 2 } },
+            // a start with no end
+            MarkerRecord {
+                ts_unix_ms: 170,
+                marker: Marker::CmdStart { seq: 2, command: "make".into() },
+            },
+            MarkerRecord { ts_unix_ms: 180, marker: Marker::Chapter { title: "c".into() } },
+        ];
+        let evs = merge_markers(&recs, 100);
+        assert!(evs.iter().any(|e| matches!(e, Event::Chapter { title, .. } if title == "ls")));
+        assert!(evs.iter().any(|e| matches!(e, Event::Command { seq: 1, exit_code: 0, .. })));
+        assert!(evs.iter().any(|e| matches!(e, Event::Command { seq: 9, exit_code: 2, command, .. } if command.is_empty())));
+        assert!(evs.iter().any(|e| matches!(e, Event::Command { seq: 2, exit_code: -1, .. })));
+        assert!(evs.iter().any(|e| matches!(e, Event::Chapter { title, .. } if title == "c")));
+    }
+
+    #[test]
+    fn split_markers_produce_no_events() {
+        assert!(Marker::CmdStart { seq: 1, command: "x".into() }.to_events(0).is_empty());
+        assert!(Marker::CmdEnd { seq: 1, exit_code: 0 }.to_events(0).is_empty());
     }
 }

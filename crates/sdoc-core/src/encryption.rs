@@ -161,6 +161,10 @@ impl SessionKey {
         match Self::read_existing(path) {
             Ok(Some(key)) => return Ok(key),
             Ok(None) => {}
+            // Another creator may be between creating the file and setting its
+            // permissions/ACL: fall through to the racing path below, which
+            // waits for the winner, instead of failing on the half-made file.
+            Err(_) if path.exists() => {}
             Err(e) => return Err(e),
         }
         if let Some(parent) = path.parent() {
@@ -213,13 +217,6 @@ impl SessionKey {
         check_key_permissions(path, &meta)?;
         let bytes = fs::read(path)
             .map_err(|e| CoreError::Other(format!("failed to read key file: {e}")))?;
-        if bytes.len() != 32 {
-            return Err(CoreError::Decryption(format!(
-                "key file {} has {} bytes; expected 32",
-                path.display(),
-                bytes.len()
-            )));
-        }
         let k: [u8; 32] = bytes.try_into().map_err(|b: Vec<u8>| {
             CoreError::Decryption(format!(
                 "key file {} has {} bytes; expected 32",
@@ -1279,5 +1276,119 @@ mod tests {
         let dir = temp_dir();
         let (p, key) = sealed_log(&dir);
         assert!(RecordLog::open_append(&p, key).is_err());
+    }
+
+    #[test]
+    fn a_key_path_that_is_a_directory_is_rejected() {
+        let dir = temp_dir();
+        let p = dir.path().join("key");
+        fs::create_dir(&p).unwrap();
+        assert!(matches!(SessionKey::load_or_create_in(&p), Err(CoreError::Decryption(_))));
+    }
+
+    #[test]
+    fn an_empty_key_file_is_rejected() {
+        let dir = temp_dir();
+        let p = dir.path().join("key");
+        fs::write(&p, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(matches!(SessionKey::load_or_create_in(&p), Err(CoreError::Decryption(_))));
+    }
+
+    #[test]
+    fn an_unknown_header_kind_is_rejected() {
+        let dir = temp_dir();
+        let p = dir.path().join("x.enc");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MAGIC_V2);
+        raw.push(99); // not a known FileKind
+        raw.push(16);
+        raw.extend_from_slice(&[0u8; 16]);
+        fs::write(&p, &raw).unwrap();
+        assert!(test_key().read_log(&p).is_err());
+    }
+
+    #[test]
+    fn a_truncated_v2_header_is_rejected() {
+        let dir = temp_dir();
+        let p = dir.path().join("h.enc");
+        fs::write(&p, MAGIC_V2).unwrap();
+        assert!(test_key().read_log(&p).is_err());
+    }
+
+    #[test]
+    fn a_log_not_starting_with_its_seal_is_rejected() {
+        let dir = temp_dir();
+        let (p, key) = sealed_log(&dir);
+        let (header, recs) = split_records(&fs::read(&p).unwrap());
+        // Put a data record before the sealed one.
+        let mut raw = header;
+        raw.extend_from_slice(&recs[1]);
+        for r in &recs {
+            raw.extend_from_slice(r);
+        }
+        let t = dir.path().join("noseal.enc");
+        fs::write(&t, &raw).unwrap();
+        assert!(matches!(key.read_log(&t), Err(CoreError::Decryption(_))));
+    }
+
+    #[test]
+    fn a_duplicate_seal_is_rejected() {
+        let dir = temp_dir();
+        let (p, key) = sealed_log(&dir);
+        let (header, recs) = split_records(&fs::read(&p).unwrap());
+        let mut raw = header;
+        for r in [&recs[0], &recs[0], &recs[1], &recs[2], &recs[3], &recs[4]] {
+            raw.extend_from_slice(r);
+        }
+        let t = dir.path().join("dupseal.enc");
+        fs::write(&t, &raw).unwrap();
+        assert!(matches!(key.read_log(&t), Err(CoreError::Decryption(_))));
+    }
+
+    #[test]
+    fn v1_salvage_keeps_the_authenticated_prefix() {
+        let dir = temp_dir();
+        let p = dir.path().join("legacy.enc");
+        let key = test_key();
+        let cipher = Aes256Gcm::new_from_slice(&key.0).unwrap();
+        let mut file = fs::File::create(&p).unwrap();
+        file.write_all(MAGIC).unwrap();
+        for line in [b"first\n".as_slice(), b"second\n".as_slice()] {
+            let mut nonce = [0u8; 12];
+            fill(&mut nonce).unwrap();
+            let ct = cipher
+                .encrypt(&generic_array::GenericArray::from_slice(&nonce).to_owned(), line)
+                .unwrap();
+            file.write_all(&((12 + ct.len()) as u32).to_le_bytes()).unwrap();
+            file.write_all(&nonce).unwrap();
+            file.write_all(&ct).unwrap();
+        }
+        drop(file);
+        // Cut inside the second record.
+        let full = fs::read(&p).unwrap();
+        fs::write(&p, &full[..full.len() - 3]).unwrap();
+        let log = key.recover_log(&p).expect("salvage");
+        assert_eq!(log.plaintext, b"first\n", "only the verified prefix is kept");
+        assert!(log.stopped.is_some(), "the discarded tail is reported");
+        assert!(key.read_log(&p).is_err(), "v1 is not a v2 log");
+    }
+
+    #[test]
+    fn enc_writer_finish_is_idempotent() {
+        let dir = temp_dir();
+        let p = dir.path().join("w.enc");
+        let key = test_key();
+        let mut w = EncWriter::new(&p, &key, FileKind::Events).unwrap();
+        w.write_all(b"x").unwrap();
+        w.finish().unwrap();
+        w.finish().unwrap(); // the drop-time seal must not add a second one
+        let log = key.read_log(&p).unwrap();
+        assert!(log.complete);
+        assert_eq!(log.plaintext, b"x");
     }
 }
