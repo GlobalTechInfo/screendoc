@@ -33,7 +33,7 @@ class Screendoc < Formula
   end
 
   def install
-    bin.install "screendoc/screendoc"
+    bin.install "screendoc"
   end
 
   test do
