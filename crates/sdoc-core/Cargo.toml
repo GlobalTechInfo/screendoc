@@ -21,6 +21,9 @@ workspace = true
  regex = "=1.13.1"
  serde = { version = "=1.0.230", features = ["derive"] }
  serde_json = "=1.0.157"
+ # Platform FFI isolation (Windows ACLs, the session advisory lock): the
+ # workspace forbids unsafe everywhere else.
+ sdoc-winacl = { version = "0.5.2", path = "../sdoc-winacl" }
 sha2 = "=0.10.9"
  thiserror = "=2.0.21"
  toml = "=1.2.1"
@@ -33,9 +36,6 @@ sha2 = "=0.10.9"
 
  [target.'cfg(windows)'.dependencies]
  ctrlc = "=3.4.2"
- # Restrictive Windows ACLs (the workspace forbids unsafe; that crate
- # isolates the DACL FFI).
- sdoc-winacl = { version = "0.5.2", path = "../sdoc-winacl" }
 
 [dev-dependencies]
 # html_reports only: no rayon/plotters, so the CI bench job stays fast.

@@ -926,13 +926,16 @@ impl Session {
             (crate::encryption::ENCRYPTED_SIDECAR, ArtifactKind::Other, false),
             ("hook.rc", ArtifactKind::Other, false),
             ("hook.cmd", ArtifactKind::Other, false),
-            (".session.lock", ArtifactKind::Temporary, false),
         ] {
             let path = self.dir.join(name);
             if required || path.exists() {
                 out.push(Artifact { name: name.into(), path, kind });
             }
         }
+        // The session lock is not a data artifact (an empty advisory lock
+        // file, held by this very process during inspection - on Windows a
+        // second handle cannot read a locked range), so it is not listed.
+
         // Derived frames: any file under frames/. An unreadable directory is
         // an error, never an empty-looking artifact list.
         match fs::read_dir(self.frames_dir()) {
@@ -1513,52 +1516,43 @@ pub(crate) fn cast_line_problem(line: &str) -> Option<String> {
 /// interleave. The lock is a file created with `create_new` (atomic);
 /// a crashed holder is detected by age and removed. Readers never take it.
 pub(crate) fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    /// Releases the lock only if it is still ours (a stale reclaim by
-    /// another process must not make us delete their lock).
-    struct Guard {
-        path: PathBuf,
-        content: String,
-    }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            if fs::read_to_string(&self.path).map(|c| c == self.content).unwrap_or(false) {
-                let _ = fs::remove_file(&self.path);
-            }
-        }
-    }
-    // A holder that is alive but slow (a huge append) must keep the lock:
-    // five minutes is far longer than any single operation.
-    const STALE: std::time::Duration = std::time::Duration::from_secs(300);
+    // An advisory OS lock on one file: atomic, race-free, and released by
+    // the OS when the process dies (no stale-lock reclaim, no owner-file
+    // protocol). It excludes other screendoc processes, not arbitrary ones.
     let path = dir.join(".session.lock");
-    let content = format!(
-        "{}-{}-{}-{}",
-        std::process::id(),
-        now_unix_ms(),
-        std::thread::current().name().unwrap_or("main"),
-        dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-    );
+    // A directory left by an older (unreleased) layout would block the open.
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+        let stale = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().map(|d| d.as_secs() > 300).unwrap_or(false))
+            .unwrap_or(false);
+        if !stale {
+            return Err(CoreError::Other(format!(
+                "session {} has an old-style lock directory; retry shortly",
+                dir.display()
+            )));
+        }
+        fs::remove_dir_all(&path)?;
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)?
+    };
+    #[cfg(not(unix))]
+    let file =
+        fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                use std::io::Write as _;
-                f.write_all(content.as_bytes())?;
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .map(|t| t.elapsed().map(|d| d > STALE).unwrap_or(false))
-                    .unwrap_or(false);
-                if stale {
-                    // Reclaim by rename: only one process can win the
-                    // rename, so two reclaimers cannot both enter.
-                    let tomb = dir.join(format!(".session.lock.stale-{}", now_unix_ms()));
-                    if fs::rename(&path, &tomb).is_ok() {
-                        let _ = fs::remove_file(&tomb);
-                    }
-                    continue;
-                }
+    let _lock = loop {
+        match sdoc_winacl::try_lock(&file)? {
+            Some(lock) => break lock,
+            None => {
                 if std::time::Instant::now() > deadline {
                     return Err(CoreError::Other(format!(
                         "session {} is locked by another screendoc process; retry shortly",
@@ -1567,10 +1561,8 @@ pub(crate) fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) ->
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(e) => return Err(e.into()),
         }
-    }
-    let _guard = Guard { path, content };
+    };
     f()
 }
 
