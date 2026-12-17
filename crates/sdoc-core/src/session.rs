@@ -926,12 +926,31 @@ impl Session {
             (crate::encryption::ENCRYPTED_SIDECAR, ArtifactKind::Other, false),
             ("hook.rc", ArtifactKind::Other, false),
             ("hook.cmd", ArtifactKind::Other, false),
-            (".session.lock", ArtifactKind::Temporary, false),
         ] {
             let path = self.dir.join(name);
             if required || path.exists() {
                 out.push(Artifact { name: name.into(), path, kind });
             }
+        }
+        // The session lock: a directory with an owner file in current
+        // releases, a plain file from older ones.
+        let lock = self.dir.join(".session.lock");
+        match fs::symlink_metadata(&lock) {
+            Ok(m) if m.is_dir() => {
+                for e in fs::read_dir(&lock)?.flatten() {
+                    out.push(Artifact {
+                        name: format!(".session.lock/{}", e.file_name().to_string_lossy()),
+                        path: e.path(),
+                        kind: ArtifactKind::Temporary,
+                    });
+                }
+            }
+            Ok(_) => out.push(Artifact {
+                name: ".session.lock".into(),
+                path: lock,
+                kind: ArtifactKind::Temporary,
+            }),
+            Err(_) => {}
         }
         // Derived frames: any file under frames/. An unreadable directory is
         // an error, never an empty-looking artifact list.
@@ -1516,21 +1535,27 @@ pub(crate) fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) ->
     /// Releases the lock only if it is still ours (a stale reclaim by
     /// another process must not make us delete their lock).
     struct Guard {
-        path: PathBuf,
-        content: String,
+        lockdir: PathBuf,
+        owner: String,
     }
     impl Drop for Guard {
         fn drop(&mut self) {
-            if fs::read_to_string(&self.path).map(|c| c == self.content).unwrap_or(false) {
-                let _ = fs::remove_file(&self.path);
+            let owner_file = self.lockdir.join("owner");
+            if fs::read_to_string(&owner_file).map(|c| c == self.owner).unwrap_or(false) {
+                let _ = fs::remove_file(&owner_file);
+                let _ = fs::remove_dir(&self.lockdir);
             }
         }
     }
     // A holder that is alive but slow (a huge append) must keep the lock:
     // five minutes is far longer than any single operation.
     const STALE: std::time::Duration = std::time::Duration::from_secs(300);
-    let path = dir.join(".session.lock");
-    let content = format!(
+    // A *directory* as the lock primitive: creating a directory is atomic
+    // everywhere, and no process needs to hold a file handle open (Windows
+    // file-sharing semantics made a file-existence lock fragile under
+    // contention).
+    let lockdir = dir.join(".session.lock");
+    let owner = format!(
         "{}-{}-{}-{}",
         std::process::id(),
         now_unix_ms(),
@@ -1539,14 +1564,13 @@ pub(crate) fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) ->
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                use std::io::Write as _;
-                f.write_all(content.as_bytes())?;
+        match fs::create_dir(&lockdir) {
+            Ok(()) => {
+                crate::session::write_private_file(&lockdir.join("owner"), owner.as_bytes())?;
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = fs::metadata(&path)
+                let stale = fs::metadata(&lockdir)
                     .and_then(|m| m.modified())
                     .map(|t| t.elapsed().map(|d| d > STALE).unwrap_or(false))
                     .unwrap_or(false);
@@ -1554,8 +1578,13 @@ pub(crate) fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) ->
                     // Reclaim by rename: only one process can win the
                     // rename, so two reclaimers cannot both enter.
                     let tomb = dir.join(format!(".session.lock.stale-{}", now_unix_ms()));
-                    if fs::rename(&path, &tomb).is_ok() {
-                        let _ = fs::remove_file(&tomb);
+                    if fs::rename(&lockdir, &tomb).is_ok() {
+                        // A file from an older release is possible too.
+                        if fs::symlink_metadata(&tomb).map(|m| m.is_dir()).unwrap_or(false) {
+                            let _ = fs::remove_dir_all(&tomb);
+                        } else {
+                            let _ = fs::remove_file(&tomb);
+                        }
                     }
                     continue;
                 }
@@ -1570,7 +1599,7 @@ pub(crate) fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) ->
             Err(e) => return Err(e.into()),
         }
     }
-    let _guard = Guard { path, content };
+    let _guard = Guard { lockdir, owner };
     f()
 }
 
