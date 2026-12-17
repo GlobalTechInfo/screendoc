@@ -61,6 +61,15 @@ mkrepo() {
   echo "$d"
 }
 
+GUARD="$HERE/formula-guard.sh"
+check "guard: newer tag proceeds" 0 -- "$GUARD" 0.5.3 0.5.2
+check "guard: older tag is refused" 3 -- "$GUARD" 0.5.2 0.5.3
+check "guard: a prerelease is below its release" 3 -- "$GUARD" 0.5.3-rc1 0.5.3
+check "guard: a release beats its prerelease" 0 -- "$GUARD" 0.5.3 0.5.3-rc1
+check "guard: equal is refused" 3 -- "$GUARD" 0.5.3 0.5.3
+check "guard: numeric, not lexicographic" 0 -- "$GUARD" 0.10.0 0.9.9
+check "guard: usage error" 2 -- "$GUARD" 1.2.3
+
 d="$(mkrepo)"
 check "clean tree passes" 0 -- "$PREFLIGHT" 1.2.3 "$d"
 check "leading v accepted" 0 -- "$PREFLIGHT" v1.2.3 "$d"
