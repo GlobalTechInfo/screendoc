@@ -2227,6 +2227,7 @@ dependencies = [
 name = "sdoc-winacl"
 version = "0.5.2"
 dependencies = [
+ "libc",
  "windows-sys 0.61.2",
 ]
 

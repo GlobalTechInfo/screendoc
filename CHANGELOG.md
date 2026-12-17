@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- The session lock is an advisory OS lock (directory-free): concurrent
+  writers are serialized without stale-lock races. It excludes other
+  screendoc processes, not arbitrary programs, and a mixed-version pair
+  (0.5.2 with this build) is not mutually excluding during an operation.
+
 ## [0.5.2] - 2026-12-16
 
 Release-readiness and security maintenance.
