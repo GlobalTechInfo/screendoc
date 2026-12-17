@@ -395,7 +395,7 @@ use lock_impl as imp;
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::imp::{well_known_sid, wide};
+    use super::acl::{well_known_sid, wide};
     use super::{restrict, verify};
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
