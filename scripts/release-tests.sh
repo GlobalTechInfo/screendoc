@@ -40,7 +40,10 @@ check_msg() { # check_msg NAME EXPECTED_EXIT MESSAGE -- command...
 # A minimal repository in the shape the preflight expects.
 mkrepo() {
   local d
-  d="$(mktemp -d)"
+  # Never continue with an empty path: every later command would then
+  # operate on the current repository.
+  d="$(mktemp -d)" || { echo "error: cannot create a temporary directory" >&2; exit 2; }
+  [ -n "$d" ] || { echo "error: empty temporary directory" >&2; exit 2; }
   git -C "$d" init -q -b main
   git -C "$d" config user.email t@example.com
   git -C "$d" config user.name t
