@@ -15,14 +15,14 @@ fuzz/corpus/
 fuzz/artifacts/
 fuzz/target/
 fuzz/Cargo.lock
-# render outputs written to CWD when running the CLI at the repo root
-/*.cast
-/*.gif
-/*.mp4
-/*.webm
-/*-final.png
-/*.png
-/*.html
+# render outputs written next to wherever the CLI runs (the repo root,
+# or a crate dir when a test forgets --out): never commit them
+*.cast
+*.gif
+*.mp4
+*.webm
+*.av1
+*-final.png
 # static build output
 dist/screendoc-*
 # Pages staging dir (docs + rustdoc api/), built by .github/workflows/docs.yml
