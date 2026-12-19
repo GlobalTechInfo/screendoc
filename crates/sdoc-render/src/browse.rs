@@ -585,6 +585,12 @@ mod tests {
         assert!(res.contains("400"), "{}", &res[..res.len().min(80)]);
         let res = get(addr, "/api/sessions?mode=wrapper&encrypted=false&sort=oldest");
         assert!(res.contains("200"), "{}", &res[..res.len().min(80)]);
+        // A search without a query and a player for an unknown session are
+        // clean client errors.
+        let res = get(addr, "/api/search");
+        assert!(res.contains("400"), "{}", &res[..res.len().min(80)]);
+        let res = get(addr, "/player/does-not-exist");
+        assert!(res.contains("404"), "{}", &res[..res.len().min(80)]);
         session.remove().ok();
     }
 }

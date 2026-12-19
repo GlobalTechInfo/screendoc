@@ -2794,7 +2794,20 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{civil_from_days, extract_excerpt, fmt_started, replay_event};
+    use super::{civil_from_days, extract_excerpt, fmt_started, md_code, replay_event};
+
+    #[test]
+    fn markdown_code_spans_cannot_be_broken_by_their_content() {
+        assert_eq!(md_code("ls -la"), "`ls -la`");
+        // A table delimiter is escaped even inside the span.
+        assert_eq!(md_code("a | b"), "`a \\| b`");
+        // The fence is always longer than any backtick run inside.
+        assert_eq!(md_code("x `y` z"), "``x `y` z``");
+        // An edge backtick needs the padded form.
+        assert_eq!(md_code("`edge`"), "`` `edge` ``");
+        // A newline would end the table row.
+        assert_eq!(md_code("two\nlines"), "`two lines`");
+    }
 
     #[test]
     fn civil_dates() {

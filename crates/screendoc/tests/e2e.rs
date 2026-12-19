@@ -2326,6 +2326,8 @@ fn insights_guided_render_and_share_roundtrip() {
     );
     assert!(std::fs::read_to_string(&md).expect("markdown written").contains('#'));
     let _ = std::fs::remove_file(&md);
+    assert_eq!(run_cli(&["screendoc", "insights", &id_a, "--secrets", "warn"]), 0);
+    assert_eq!(run_cli(&["screendoc", "insights", &id_a, "--markdown", "-"]), 0);
 
     assert_eq!(run_cli(&["screendoc", "render", &id_a, "--suggest"]), 0);
     let out = std::env::temp_dir().join(format!("goal-{}-{id_a}", std::process::id()));
@@ -2355,6 +2357,29 @@ fn insights_guided_render_and_share_roundtrip() {
     );
     assert!(share.join(format!("screendoc-share-{id_a}")).exists(), "bundle staged");
     let _ = std::fs::remove_dir_all(&share);
+
+    let share2 = std::env::temp_dir().join(format!("share2-{}-{id_a}", std::process::id()));
+    assert_eq!(
+        run_cli(&[
+            "screendoc",
+            "share",
+            &id_a,
+            "--out",
+            share2.to_str().unwrap(),
+            "--secret",
+            "--yes",
+            "--json"
+        ]),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&share2);
+
+    let out2 = std::env::temp_dir().join(format!("goal2-{}-{id_a}", std::process::id()));
+    assert_eq!(
+        run_cli(&["screendoc", "render", &id_a, "--goal", "docs", "--out", out2.to_str().unwrap()]),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&out2);
 }
 
 /// Run `import --json` and return the printed session id.
