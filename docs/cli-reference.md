@@ -3,7 +3,7 @@ Do not edit by hand: run `UPDATE_CLI_REF=1 cargo test -p screendoc --test cli_re
 
 # CLI reference
 
-screendoc 0.5.2
+screendoc 0.6.0
 
 Every command and option, generated from the parser itself. Configuration is documented in [configuration.md](configuration.md); the stored format in [event-schema.md](event-schema.md).
 
