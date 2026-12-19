@@ -5,7 +5,7 @@ class Screendoc < Formula
   # workflow backfills this file on main after every tagged
   # release, so the formula on main is always one release
   # behind the newest tag.
-  version "0.5.2"
+  version "0.6.0"
 
   livecheck do
     url :stable
@@ -15,20 +15,20 @@ class Screendoc < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/GlobalTechInfo/screendoc/releases/download/v#{version}/screendoc-aarch64-apple-darwin.tar.gz"
-      sha256 "7a359752b46c3fa248d7e43e6cbc2313f7d8cc6a22cbb05ab1d131724476c2f7"
+      sha256 "b13c7cb1c6797b0bfab4faef53fe61103101332367fadec1480e9090d2982945"
     else
       url "https://github.com/GlobalTechInfo/screendoc/releases/download/v#{version}/screendoc-x86_64-apple-darwin.tar.gz"
-      sha256 "2b33cf68377c28b8fe06862ec9599a2bc44e7df680fe3300776ad186201e9eb1"
+      sha256 "795a06312096bcf122a02ef1f94a9397f217fe88ba43f2faf870923599b3962f"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/GlobalTechInfo/screendoc/releases/download/v#{version}/screendoc-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "1642ca2e3930aa23f37fb82a01f81058c3b04f7b7d7f9be47b2d81e9ad29aaa7"
+      sha256 "f1f7ac8977de3c4e3af44c36101726e036a7d87f88fe30b6b98202e3d1fa9874"
     else
       url "https://github.com/GlobalTechInfo/screendoc/releases/download/v#{version}/screendoc-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "8bccb59191297fb11cc3d48f1207dc82e3562abdedcc49e0b5239260fe5bd9e1"
+      sha256 "2b7ec94640d5cc977b074c1231b1fe8d7ac23784f6bb62a0fdad2577859ecbc3"
     end
   end
 
