@@ -2185,6 +2185,7 @@ dependencies = [
  "flate2",
  "generic-array",
  "getrandom 0.3.3",
+ "libc",
  "proptest",
  "regex",
  "sdoc-winacl",

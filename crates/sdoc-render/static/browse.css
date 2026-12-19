@@ -61,6 +61,15 @@ td .id { font-family: var(--mono); font-size: 12px; color: var(--dim); display: 
 .hint { color: var(--dim); font-size: 12px; }
 
 /* Narrow screens: stack the detail under the list, let the table scroll. */
+/* Copy feedback in the detail actions: success fades, failure offers the
+   command in a selectable field. */
+.copy-note { list-style: none; font-size: 12px; color: var(--dim); }
+.copy-fallback {
+  display: block; width: 100%; margin-top: 4px; padding: 4px 6px;
+  font-family: var(--mono); font-size: 12px;
+  color: var(--fg); background: var(--bg); border: 1px solid var(--border);
+}
+
 @media (max-width: 900px) {
   .cols { grid-template-columns: 1fr; }
   .listcol { overflow-x: auto; }

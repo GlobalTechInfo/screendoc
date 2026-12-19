@@ -151,6 +151,10 @@ async fn detail_handler(Path(id): Path<String>) -> Response {
             let rules = secret_rules();
             d.commands_preview =
                 d.commands_preview.iter().map(|c| mask_rules(c, &rules).0).collect();
+            // Automatic chapter titles embed command text: mask them too.
+            for c in &mut d.chapters {
+                c.title = mask_rules(&c.title, &rules).0;
+            }
             Json(d).into_response()
         }
         Err(e) => session_error_response(&id, &e),
@@ -177,10 +181,21 @@ async fn search_handler(Query(p): Query<SearchParams>) -> Response {
     // Mask every hit the same way the exporters do: a search preview is
     // never raw terminal text.
     let rules = secret_rules();
+    // Encrypted session content is never copied into a preview: the hit's
+    // metadata stays discoverable, its text is withheld (explicit playback
+    // is the separate, scoped player).
+    let mut enc_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let masked: Vec<serde_json::Value> = hits
         .iter()
         .map(|h| {
-            let (text, _) = mask_rules(&h.text, &rules);
+            let enc = *enc_cache.entry(h.session.clone()).or_insert_with(|| {
+                Session::open(&h.session).map(|s| s.is_encrypted()).unwrap_or(true)
+            });
+            let text = if enc {
+                "[encrypted session: open it in the player]".to_string()
+            } else {
+                mask_rules(&h.text, &rules).0
+            };
             serde_json::json!({
                 "kind": h.kind,
                 "session": h.session,
@@ -198,13 +213,30 @@ async fn search_handler(Query(p): Query<SearchParams>) -> Response {
 
 // --- scoped player ------------------------------------------------------
 
+/// Percent-encode `s` as a single URL path component (RFC 3986
+/// unreserved characters stay as they are).
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 /// Serve the single-session player page for one session, with its data
 /// endpoints scoped under `/player/<id>/` so the page's absolute fetches
 /// (`/cast`, `/events`, `/meta`) resolve to the right session.
 async fn player_page(Path(id): Path<String>) -> Response {
     match Session::open(&id) {
         Ok(_s) => {
-            let base = format!("/player/{id}/");
+            // A renamed session id may hold URL-significant characters
+            // (`#`, `?`, `"`, …): it is one encoded path component.
+            let base = format!("/player/{}/", encode_path_segment(&id));
             let html = INDEX_HTML
                 .replace("fetch(\"/meta\")", &format!("fetch(\"{base}meta\")"))
                 .replace("fetch(\"/cast\")", &format!("fetch(\"{base}cast\")"))
@@ -494,6 +526,12 @@ mod tests {
             "lan mode must bind a non-loopback interface, got {}",
             lan.addr
         );
+    }
+
+    #[test]
+    fn path_segments_are_encoded() {
+        assert_eq!(encode_path_segment("plain-id_1.2~x"), "plain-id_1.2~x");
+        assert_eq!(encode_path_segment("a#b?c\"d e"), "a%23b%3Fc%22d%20e");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

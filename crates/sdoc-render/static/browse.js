@@ -38,7 +38,7 @@ function stateClass(st) {
   switch (st) {
     case "finalized": case "recording": return "ok";
     case "interrupted": case "corrupt": return "err";
-    case "recovery-required": case "finalizing": return "warn";
+    case "recovery_required": case "finalizing": return "warn";
     default: return "";
   }
 }
@@ -51,9 +51,15 @@ async function load() {
   if (state.status) p.set("status", state.status);
   if (state.mode) p.set("mode", state.mode);
   if (state.encrypted) p.set("encrypted", state.encrypted);
-  const res = await fetch("/api/sessions?" + p.toString());
-  if (!res.ok) { $("count").textContent = "list failed: " + res.status; return; }
-  const data = await res.json();
+  let data;
+  try {
+    const res = await fetch("/api/sessions?" + p.toString());
+    if (!res.ok) { $("count").textContent = "list failed: " + res.status; return; }
+    data = await res.json();
+  } catch (err) {
+    $("count").textContent = "list failed: " + err;
+    return;
+  }
   rows = data.items;
   selected = -1;
   renderRows();
@@ -130,14 +136,22 @@ function selectAndOpen(i) {
 
 async function openDetail(id) {
   detailId = id;
-  const res = await fetch("/api/sessions/" + encodeURIComponent(id));
   const d = $("detail");
-  if (!res.ok) {
-    $("d-title").textContent = "detail failed: " + res.status;
+  const clearDetail = () => {
+    for (const el of ["d-meta", "d-chapters", "d-commands", "d-actions"]) $(el).innerHTML = "";
+  };
+  let data;
+  try {
+    const res = await fetch("/api/sessions/" + encodeURIComponent(id));
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    data = await res.json();
+  } catch (err) {
+    // Never leave the previous session's content under a failure heading.
+    clearDetail();
+    $("d-title").textContent = "detail failed: " + err.message;
     d.hidden = false;
     return;
   }
-  const data = await res.json();
   const s = data.summary;
   $("d-title").textContent = s.title || s.id;
   const meta = $("d-meta");
@@ -200,16 +214,41 @@ async function openDetail(id) {
     acts.appendChild(li);
   };
   mk("▶ Open player", () => { window.open("/player/" + encodeURIComponent(id), "_self"); });
-  mk("⧉ Copy play command", () => copyText("screendoc play " + s.id));
-  mk("⧉ Copy share command", () => copyText("screendoc share " + s.id + " --secret --yes"));
+  mk("⧉ Copy play command", () => copyText("screendoc play " + shQuote(s.id)));
+  mk("⧉ Copy share command", () => copyText("screendoc share " + shQuote(s.id) + " --secret --yes"));
   d.hidden = false;
   d.focus();
 }
 
+// POSIX single-quote: the rename command allows any character in an id.
+function shQuote(s) {
+  return "'" + String(s).replace(/'/g, "'\\''") + "'";
+}
+
 function copyText(t) {
-  const done = () => { /* transient feedback */ };
+  const feedback = (ok) => {
+    const li = document.createElement("li");
+    li.className = "copy-note";
+    if (ok) {
+      li.textContent = "copied";
+      setTimeout(() => li.remove(), 1500);
+    } else {
+      // Automatic copying failed: offer the text itself, selected.
+      const inp = document.createElement("input");
+      inp.value = t;
+      inp.readOnly = true;
+      inp.className = "copy-fallback";
+      inp.setAttribute("aria-label", "copy failed; select and copy this command");
+      li.append("copy failed: ", inp);
+      inp.focus();
+      inp.select();
+    }
+    $("d-actions").appendChild(li);
+  };
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(t).then(done, done);
+    navigator.clipboard.writeText(t).then(() => feedback(true), () => feedback(false));
+  } else {
+    feedback(false);
   }
 }
 

@@ -67,7 +67,7 @@ There is no cache directory and no hidden copy elsewhere.
 | `frames/` | derived images of the terminal | can show any recorded text; deleted by redaction |
 | `.recovery-backup-*` | copies of the files recovery rewrites | may be pre-redaction; deleted by redaction |
 | `.redaction-journal.json`, `.redact-*` | digests and staged copies | 0600/0700, removed after commit or recovery |
-| `.session.lock` | no (a holder pid + timestamp marker only) | not a data artifact: an advisory OS lock, released automatically when the process exits; a fresh lock file from an older lock generation is refused (mixed-version guard) |
+| `.session.lock` | no (a holder pid + timestamp marker only) | not a data artifact: an advisory OS lock, released automatically when the process exits; a fresh lock file from an older lock generation is refused (mixed-version guard, best effort: an empty file caught mid-write or a marker older than five minutes can evade it, so stop all versions before switching) |
 | `hook.rc`, `hook.cmd`, `encrypted` | no terminal content | scripts / empty marker |
 
 ## What inspect scans

@@ -94,8 +94,9 @@ else
   row "fixture: chapters + bookmark" FAIL "record exited $REC_RC"
 fi
 
-# A fake GitHub PAT that the built-in secret rules must find and redact.
-FAKE_GHP="ghp_$(printf 'a%.0s' 1 2 3 4 5 6 7 8 9)$(printf '0%.0s' 1 2 3 4 5 6 7 8 9)"
+# A fake GitHub PAT that the built-in secret rules must find and redact
+# (the ghp_ rule wants at least 20 characters after the prefix).
+FAKE_GHP="ghp_$(printf 'a%.0s' {1..18})$(printf '0%.0s' {1..18})"
 if "$BASE" record --size 80x24 bash -lc "echo \"token $FAKE_GHP\"; sleep 0.2" >/dev/null 2>&1; then
   RED="$(newest)"; row "fixture: redaction target" PASS "$RED"
 else row "fixture: redaction target" FAIL "record failed"; fi
@@ -123,11 +124,15 @@ freeze() {
 # operations and is now gone or changed, or a new file that is not a
 # derived/scratch artifact.
 check_preserved() { # check_preserved BEFORE AFTER
-  local before=$1 after=$2 p
+  local before=$1 after=$2 h p ah
   local violations=0
-  while read -r _ p; do
-    if ! awk -v p="$p" '$2==p {found=1} END {exit found?0:1}' "$after" 2>/dev/null; then
-      awk -v p="$p" '$2==p {print "    missing or changed: " p; exit}' "$before"
+  while read -r h p; do
+    ah="$(awk -v p="$p" '$2==p {print $1; exit}' "$after" 2>/dev/null)"
+    if [ -z "$ah" ]; then
+      echo "    missing: $p"
+      violations=1
+    elif [ "$ah" != "$h" ]; then
+      echo "    changed: $p"
       violations=1
     fi
   done < <(awk '{print $1, $2}' "$before")
@@ -170,6 +175,18 @@ else
   row "data preserved (read-only)" FAIL "read-only operations rewrote session data"
 fi
 
+# Findings exit 1: the fixture token must be found before redaction, and
+# the post-redaction inspect below (exit 0) proves it is gone.
+if "$CUR" inspect "$RED" >/dev/null 2>&1; then
+  row "current: inspect finds the fixture token" FAIL "no finding before redaction"
+else
+  INSPECT_RC=$?
+  if [ "$INSPECT_RC" -eq 1 ]; then
+    row "current: inspect finds the fixture token" PASS ""
+  else
+    row "current: inspect finds the fixture token" FAIL "inspect exited $INSPECT_RC"
+  fi
+fi
 run "current: redact (v0.5.2 session)" "$CUR" redact "$RED" --secret --yes
 run "current: inspect after redact" "$CUR" inspect "$RED"
 run "current: render encrypted (key usable)" "$CUR" render "$ENC" --cast --out "$OUT"

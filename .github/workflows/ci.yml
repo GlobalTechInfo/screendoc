@@ -246,7 +246,9 @@ jobs:
           url=""
           while IFS= read -r l; do
             case "$l" in
-              *"url "*) url="${l#*\"}"; url="${url%%\"*}"; url="${url//\#\{version\}/$ver}" ;;
+              *"url "*)
+                [ -z "$url" ] || { echo "error: url without a sha256: $url" >&2; exit 1; }
+                url="${l#*\"}"; url="${url%%\"*}"; url="${url//\#\{version\}/$ver}" ;;
               *"sha256 "*)
                 want="${l#*\"}"; want="${want%%\"*}"
                 [ -n "$url" ] || { echo "error: sha256 without a url: $l" >&2; exit 1; }
@@ -259,6 +261,7 @@ jobs:
                 url="" ;;
             esac
           done <<< "$lines"
+          [ -z "$url" ] || { echo "error: last url has no sha256: $url" >&2; exit 1; }
           echo "formula checksums for v$ver verified against the published assets"
 
   script-analysis-windows:

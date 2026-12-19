@@ -35,6 +35,23 @@ COMMIT="$(git rev-parse HEAD)"
   exit 1
 }
 
+# The tag must pin a commit whose CI on main succeeded (the release
+# workflow re-checks this; failing here avoids a useless tag).
+if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+  SLUG="$(git remote get-url origin | sed -E 's#(git@|https://)github.com[:/]##; s#\.git$##')"
+  CONCLUSIONS="$(gh api "repos/$SLUG/actions/workflows/ci.yml/runs?head_sha=$COMMIT&per_page=100" \
+    --jq '[.workflow_runs[] | select(.event=="push") | .conclusion // "pending"] | unique | join(",")' 2>/dev/null || echo "")"
+  case ",$CONCLUSIONS," in
+    *",success,"*) : ;;
+    *)
+      echo "error: no successful CI run on main for $COMMIT (found: ${CONCLUSIONS:-none}); wait for CI before tagging" >&2
+      exit 1
+      ;;
+  esac
+else
+  echo "warning: gh is unavailable; the release workflow will re-check CI for the tag" >&2
+fi
+
 git tag "v${TAG#v}" "$COMMIT"
 if ! git push origin "v${TAG#v}"; then
   # Remove the local tag so a retry is not blocked by it.

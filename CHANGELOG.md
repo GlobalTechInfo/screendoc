@@ -31,11 +31,15 @@ All notable changes to this project are documented in this file, following
 
 - Do not run two screendoc versions concurrently against the same store.
   The guard detects an older process that holds its file-based lock and
-  fails closed; it cannot detect an older process writing while holding
-  no lock, or vice versa. Use one binary version per store; stop every
-  screendoc process (recordings, hooks, automation), then switch the
-  installed version. Downgrading is data-safe: the store layout is
-  unchanged, and the lock marker is lock state, not session data.
+  fails closed, but it is best effort: v0.5.2 creates the lock file
+  before writing its holder token, so a read in that instant sees an
+  empty file, and a lock file older than five minutes is treated as
+  stale even if the older process is still alive. It also cannot detect
+  an older process writing while holding no lock, or vice versa. Use one
+  binary version per store; stop every screendoc process (recordings,
+  hooks, automation), then switch the installed version. Downgrading is
+  data-safe: the store layout is unchanged, and the lock marker is lock
+  state, not session data.
 
 ### Added
 

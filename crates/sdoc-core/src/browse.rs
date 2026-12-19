@@ -5,6 +5,7 @@
 //! reads terminal content into the list view: a session's list entry is
 //! metadata only, and search previews are the caller's responsibility to
 //! mask with the shared secret policy.
+use crate::redact::{mask_rules, secret_rules};
 
 use std::path::{Path, PathBuf};
 
@@ -223,6 +224,7 @@ pub fn session_detail(id: &str) -> Result<SessionDetail> {
         .collect();
     let commands_preview = commands
         .iter()
+        .skip(commands.len().saturating_sub(20))
         .take(20)
         .map(|e| match e {
             Event::Command { command, .. } => command.clone(),
@@ -287,30 +289,47 @@ pub fn search(query: &str, only: Option<&str>) -> Result<SearchResult> {
                 continue;
             }
         };
-        if let Ok(events) = sess.read_events() {
-            for e in &events {
-                if let Event::Command { at_ms, command, .. } = e
-                    && command.to_ascii_lowercase().contains(&needle)
-                {
-                    hits.push(SearchHit {
-                        kind: "command",
-                        session: m.id.clone(),
-                        at_ms: *at_ms,
-                        text: command.clone(),
-                    });
+        // A session whose content cannot be read is reported as skipped,
+        // never silently left unsearched; readable content still counts.
+        let mut unreadable = false;
+        match sess.read_events() {
+            Ok(events) => {
+                for e in &events {
+                    if let Event::Command { at_ms, command, .. } = e
+                        && command.to_ascii_lowercase().contains(&needle)
+                    {
+                        hits.push(SearchHit {
+                            kind: "command",
+                            session: m.id.clone(),
+                            at_ms: *at_ms,
+                            text: command.clone(),
+                        });
+                    }
                 }
             }
+            Err(_) => unreadable = true,
         }
-        if m.video
-            && let Ok(cast) = sess.read_cast_text()
-            && cast.to_ascii_lowercase().contains(&needle)
-        {
-            hits.push(SearchHit {
-                kind: "output",
-                session: m.id.clone(),
-                at_ms: 0,
-                text: excerpt(&cast, &needle),
-            });
+        if m.video {
+            match sess.read_cast_text() {
+                Ok(cast) => {
+                    if cast.to_ascii_lowercase().contains(&needle) {
+                        // Mask the whole text *before* truncating: an
+                        // excerpt cut first can hide the context the
+                        // detectors need. Matching above stays raw.
+                        let safe = mask_rules(&cast, &secret_rules()).0;
+                        hits.push(SearchHit {
+                            kind: "output",
+                            session: m.id.clone(),
+                            at_ms: 0,
+                            text: excerpt(&safe, &needle),
+                        });
+                    }
+                }
+                Err(_) => unreadable = true,
+            }
+        }
+        if unreadable && !skipped.iter().any(|id| id == &m.id) {
+            skipped.push(m.id.clone());
         }
     }
     Ok(SearchResult { hits, skipped })
@@ -635,6 +654,63 @@ mod tests {
         for id in [keep, skip] {
             Session::open(&id).ok().map(|s| s.remove().ok());
         }
+    }
+
+    #[test]
+    fn preview_shows_the_most_recent_commands() {
+        let t = unique();
+        let (id, _) = tagged(false, &t);
+        let s = Session::open(&id).unwrap();
+        for i in 0..21u64 {
+            s.append_event(&Event::Command {
+                at_ms: i,
+                seq: i + 1,
+                command: format!("cmd-{i:02}"),
+                exit_code: 0,
+            })
+            .unwrap();
+        }
+        let d = session_detail(&id).unwrap();
+        assert_eq!(d.commands_preview.len(), 20);
+        assert_eq!(d.commands_preview[0], "cmd-01", "the oldest command is dropped");
+        assert_eq!(d.commands_preview[19], "cmd-20", "the newest command is kept");
+        s.remove().ok();
+    }
+
+    #[test]
+    fn unreadable_content_is_reported_as_skipped() {
+        let t = unique();
+        let (id, _) = tagged(false, &t);
+        let s = Session::open(&id).unwrap();
+        s.append_event(&Event::Command {
+            at_ms: 1,
+            seq: 1,
+            command: format!("searchable {t}"),
+            exit_code: 0,
+        })
+        .unwrap();
+        std::fs::write(s.events_path(), b"{not json\n").unwrap();
+        let r = search(&t, Some(&id)).unwrap();
+        assert!(r.skipped.contains(&id), "an unsearched session is reported: {:?}", r.skipped);
+        s.remove().ok();
+    }
+
+    #[test]
+    fn output_previews_are_masked_before_truncation() {
+        let t = unique();
+        let (id, _) = tagged(false, &t);
+        let s = Session::open(&id).unwrap();
+        let token = format!("ghp_{}{}", "a".repeat(18), "0".repeat(18));
+        s.write_cast_text(&format!(
+            "{{\"version\":2,\"width\":40,\"height\":8}}\n[0.0, \"o\", \"{token} {t}\"]\n"
+        ))
+        .unwrap();
+        let needle = &token[token.len() - 20..];
+        let r = search(needle, Some(&id)).unwrap();
+        let out = r.hits.iter().find(|h| h.kind == "output").expect("cast hit");
+        assert!(out.text.contains("***"), "the policy is applied: {}", out.text);
+        assert!(!out.text.contains(&token[..20]), "no secret in the preview: {}", out.text);
+        s.remove().ok();
     }
 
     #[test]

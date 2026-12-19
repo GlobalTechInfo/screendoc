@@ -300,9 +300,30 @@ jobs:
   # itself and is enforced by branch protection.
   gate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
-      - run: sudo apt-get install -y shellcheck
+      - name: require a successful CI run for the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The full suite (tests, fuzz, CodeQL, coverage) runs in CI on
+          # main and on pull requests; the tag must pin a commit that
+          # already passed it on main.
+          sha="$GITHUB_SHA"
+          conclusions=$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=100" \
+            --jq '[.workflow_runs[] | select(.event=="push") | .conclusion // "pending"] | unique | join(",")')
+          case ",$conclusions," in
+            *",success,"*) ;;
+            *)
+              echo "error: no successful CI run on main for $sha (found: ${conclusions:-none});" \
+                   "let CI pass before tagging" >&2
+              exit 1
+              ;;
+          esac
       - name: release preflight (clean tag tree, version, changelog, docs)
         run: ./scripts/release-preflight.sh "${GITHUB_REF#refs/tags/}" . --tagged
       - name: script and self-check suites
@@ -449,8 +470,8 @@ jobs:
             "  version \"${VERSION}\"" \
             '' \
             '  livecheck do' \
-            '    url "https://api.github.com/repos/GlobalTechInfo/screendoc/releases/latest"' \
-            '    regex(/v?([0-9]+\.[0-9]+\.[0-9]+)/i)' \
+            '    url :stable' \
+            '    strategy :github_latest' \
             '  end' \
             '' \
             '  on_macos do' \
@@ -464,7 +485,7 @@ jobs:
             '  end' \
             '' \
             '  on_linux do' \
-            '    if Hardware::CPU.aarch64?' \
+            '    if Hardware::CPU.arm?' \
             "      url \"https://github.com/GlobalTechInfo/screendoc/releases/download/v#{version}/screendoc-aarch64-unknown-linux-gnu.tar.gz\"" \
             "      sha256 \"${LINUX_ARM_SHA}\"" \
             '    else' \

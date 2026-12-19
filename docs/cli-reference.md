@@ -521,7 +521,7 @@ Options and arguments:
 - `--json`: Machine-readable output (the bundle's JSON and manifest path) (default: `false`)
 - `--out <OUT>`: Where to place the share bundle (default `./screendoc-share`) (default: `screendoc-share`)
 - `--rules <FILE>`: Redact with a rules file: one rule per line, `regex` or `regex<TAB>replacement` (`#` comments allowed)
-- `--secret`: Redact with the built-in high-precision secret detectors (cloud keys, VCS tokens, private-key blocks, …) (default: `false`)
+- `--secret`: Redact with the built-in high-precision secret detectors (cloud keys, VCS tokens, private-key blocks, …); they run by default unless a --rules policy is given (default: `false`)
 - `--yes`: Confirm the irreversible redaction of the staged copy (default: `false`)
 
 ### `screendoc stats`

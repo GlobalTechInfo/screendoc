@@ -48,7 +48,7 @@ replace installing and exercising the published artifact on real targets.
 
 ## Upgrade compatibility (v0.5.2 -> this release)
 
-`scripts/upgrade-compat.sh` builds this tree, creates a fixture store with
+`scripts/upgrade-compat.sh` uses this tree's binary, creates a fixture store with
 the released v0.5.2 binary (plaintext, encrypted, chapters/bookmarks, a
 redaction target, an interrupted session), then re-runs every capability
 against that store with the new binary. It fails if read-only operations
@@ -57,6 +57,7 @@ working, or if any operation regresses. It runs in CI on Linux; record
 its output in the release notes.
 
 ```sh
+cargo build                          # the script does not build the tree
 scripts/upgrade-compat.sh --current ./target/debug/screendoc
 ```
 
@@ -73,6 +74,19 @@ direction**: the two lock generations do not mutually exclude each other
 (the new build refuses a live older lock file; an older build does not
 know about the marker). Stop every screendoc process (recordings, hooks,
 automation) before switching the installed version, then start it again.
+
+Stopping the processes is not enough on its own: the new build leaves its
+`.session.lock` marker file behind (release does not delete it), and a
+v0.5.2 writer treats an existing lock file as held unless it is older
+than 300 seconds - otherwise it waits 10 seconds and fails. So either wait
+for the marker to age out, or, with every screendoc process stopped,
+delete the leftover markers before starting the older version:
+
+```sh
+find ~/.screendoc/sessions -name .session.lock -delete
+```
+
+The markers are lock state only; deleting them loses no session data.
 
 ## Manual checks per release
 

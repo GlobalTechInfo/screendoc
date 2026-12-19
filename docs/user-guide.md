@@ -319,8 +319,9 @@ screendoc diff <a> <b> --json
 Exit codes: `0` identical, `1` differences, `2` error. Normalization is
 documented in the output notes: ANSI escapes are stripped, carriage
 returns resolved, whitespace collapsed; timestamps are never compared.
- Every printed line passes the secret-masking policy (default `mask`), so
- the output is safe to share.
+ Every printed line passes the secret-masking policy (default `mask`):
+ masking is best effort (it cannot detect every secret), `warn` only
+ reports, `allow` leaves the text unmasked - review before publishing.
 
 ## Insights
 
@@ -335,9 +336,10 @@ Insights are derived only from the recorded event log (no telemetry, no
 inference beyond it). Command runtimes are **estimates** (the gap to the
 next event, idle time included) and are labeled as such; a `-1` exit code
 is counted as "unknown", not a failure. `--top N` and `--min-repeats N`
-shape the reports. Command text always passes the secret-masking policy
-(`--secrets mask|warn|allow`, default `mask`), so the Markdown/JSON output
-is safe to attach to an issue.
+shape the reports. Command text passes the secret-masking policy
+(`--secrets mask|warn|allow`, default `mask`) before it is emitted:
+masking is best effort, `warn` and `allow` keep the original text - read
+the report before attaching it to an issue.
 
 ## Git context
 

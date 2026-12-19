@@ -435,7 +435,8 @@ pub enum Command {
         #[arg(long, default_value = "screendoc-share")]
         out: PathBuf,
         /// Redact with the built-in high-precision secret detectors
-        /// (cloud keys, VCS tokens, private-key blocks, …).
+        /// (cloud keys, VCS tokens, private-key blocks, …); they run by
+        /// default unless a --rules policy is given.
         #[arg(long)]
         secret: bool,
         /// Redact with a rules file: one rule per line,

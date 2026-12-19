@@ -682,15 +682,7 @@ fn goal_plan(goal: &str) -> Option<GoalPlan> {
             blurb: "one short video per chapter",
             ..p
         }),
-        "stills" => Some(GoalPlan {
-            mp4: true,
-            chapters: true,
-            no_full: true,
-            frames: true,
-            needs_ffmpeg: true,
-            blurb: "PNG stills at chapter boundaries",
-            ..p
-        }),
+        "stills" => Some(GoalPlan { frames: true, blurb: "PNG stills at chapter boundaries", ..p }),
         "all" => Some(GoalPlan {
             gif: true,
             mp4: true,
@@ -863,6 +855,25 @@ fn insights(
     json: bool,
     markdown: Option<&Path>,
 ) -> Result<i32> {
+    match insights_inner(a, b, top, min_repeats, secrets, json, markdown) {
+        Ok(code) => Ok(code),
+        // The documented status for any error (main would map it to 1).
+        Err(e) => {
+            eprintln!("insights failed: {e:#}");
+            Ok(2)
+        }
+    }
+}
+
+fn insights_inner(
+    a: &str,
+    b: Option<&str>,
+    top: u32,
+    min_repeats: u32,
+    secrets: Option<&str>,
+    json: bool,
+    markdown: Option<&Path>,
+) -> Result<i32> {
     use sdoc_core::insights::{
         CompareInsights, InsightsOptions, SessionInsights, compare_insights, session_insights,
     };
@@ -933,6 +944,29 @@ fn insights(
     Ok(0)
 }
 
+/// A command as a Markdown code span that its own content cannot break:
+/// table pipes are escaped and the delimiter is a backtick run longer than
+/// any inside the text (CommonMark), padded when an edge is a backtick.
+fn md_code(text: &str) -> String {
+    let escaped = text.replace('|', "\\|").replace('\n', " ");
+    let mut longest = 0;
+    let mut cur = 0;
+    for ch in escaped.chars() {
+        if ch == '`' {
+            cur += 1;
+            longest = longest.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let fence = "`".repeat(longest + 1);
+    if escaped.starts_with('`') || escaped.ends_with('`') {
+        format!("{fence} {escaped} {fence}")
+    } else {
+        format!("{fence}{escaped}{fence}")
+    }
+}
+
 /// One session's insight summary, human-readable.
 fn print_single_insights(s: &sdoc_core::SessionInsights) {
     let rate = (s.success_rate * 100.0).round();
@@ -977,14 +1011,24 @@ fn insights_markdown_single(s: &sdoc_core::SessionInsights) -> String {
         out.push_str("\n## Repeated failures\n\n");
         out.push_str("| command | failures | last exit |\n|---|---|---|\n");
         for r in &s.repeated_failures {
-            out.push_str(&format!("| `{}` | {} | {} |\n", r.command, r.failures, r.last_exit_code));
+            out.push_str(&format!(
+                "| {} | {} | {} |\n",
+                md_code(&r.command),
+                r.failures,
+                r.last_exit_code
+            ));
         }
     }
     if !s.longest.is_empty() {
         out.push_str("\n## Longest commands (estimated)\n\n");
         out.push_str("| command | est. ms | seq |\n|---|---|---|\n");
         for l in &s.longest {
-            out.push_str(&format!("| `{}` | {} | {} |\n", l.command, l.estimated_ms, l.seq));
+            out.push_str(&format!(
+                "| {} | {} | {} |\n",
+                md_code(&l.command),
+                l.estimated_ms,
+                l.seq
+            ));
         }
     }
     out.push_str(
@@ -1008,10 +1052,10 @@ fn insights_markdown_compare(c: &sdoc_core::CompareInsights) -> String {
     if !c.newly_failed.is_empty() || !c.now_passing.is_empty() {
         out.push_str("\n## Outcome changes (A → B)\n\n");
         for x in &c.newly_failed {
-            out.push_str(&format!("- newly failing: `{x}`\n"));
+            out.push_str(&format!("- newly failing: {}\n", md_code(x)));
         }
         for x in &c.now_passing {
-            out.push_str(&format!("- now passing: `{x}`\n"));
+            out.push_str(&format!("- now passing: {}\n", md_code(x)));
         }
     }
     out.push_str(
@@ -2067,7 +2111,7 @@ fn inspect(
     }
 }
 
-/// `screendoc share <id> [--out DIR] [--secret | --rules FILE] [--yes] [--json]`.
+/// `screendoc share <id> [--out DIR] [--secret] [--rules FILE] [--yes] [--json]`.
 ///
 /// Safe Share preparation (roadmap SDOC-060-003): inspect, stage a separate
 /// copy, redact the copy, re-inspect it, export only when clean, and write
@@ -2084,13 +2128,34 @@ fn share(
     yes: bool,
     json: bool,
 ) -> Result<i32> {
+    match share_inner(id, out, secret, rules_file, yes, json) {
+        Ok(code) => Ok(code),
+        // The documented status for any preparation or export error
+        // (main would otherwise map it to 1 = confirmation pending).
+        Err(e) => {
+            eprintln!("share failed: {e:#}");
+            Ok(2)
+        }
+    }
+}
+
+fn share_inner(
+    id: &str,
+    out: &Path,
+    secret: bool,
+    rules_file: Option<&Path>,
+    yes: bool,
+    json: bool,
+) -> Result<i32> {
     use sdoc_core::inspect::inspect_session;
     use sdoc_core::redact::{CompiledRule, parse_rules_file, secret_rules};
     use sdoc_core::share::prepare_share;
 
-    // The redaction policy: built-in detectors and/or a rules file.
+    // The redaction policy: built-in detectors and/or a rules file. A share
+    // never runs with no detectors: without an explicit policy the built-ins
+    // are the floor (a custom-only policy stays available via --rules).
     let mut rule_list: Vec<CompiledRule> = Vec::new();
-    if secret {
+    if secret || rules_file.is_none() {
         rule_list.extend(secret_rules());
     }
     if let Some(f) = rules_file {
@@ -2783,7 +2848,10 @@ mod tests {
         let docs = goal_plan("docs").unwrap();
         assert!(docs.md && docs.export_json && !docs.needs_ffmpeg);
         let stills = goal_plan("stills").unwrap();
-        assert!(stills.frames && stills.no_full && stills.needs_ffmpeg);
+        assert!(
+            stills.frames && !stills.mp4 && !stills.chapters && !stills.needs_ffmpeg,
+            "stills are PNG frames only: no video encoding (and so no ffmpeg)"
+        );
         // Unknown goals are refused, not guessed.
         assert!(goal_plan("banana").is_none());
     }

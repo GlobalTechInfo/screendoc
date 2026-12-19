@@ -33,6 +33,7 @@ sha2 = "=0.10.9"
  # equivalent is ctrlc.
  [target.'cfg(unix)'.dependencies]
  signal-hook = "=0.4.6"
+libc = "=0.2.191"
 
  [target.'cfg(windows)'.dependencies]
  ctrlc = "=3.4.2"

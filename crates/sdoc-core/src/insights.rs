@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use crate::err::Result;
-use crate::event::Event;
+use crate::event::{ChapterSource, Event};
 use crate::redact::{RedactionSummary, SecretPolicy, apply_secret_policy};
 use crate::session::Session;
 
@@ -171,24 +171,42 @@ pub fn session_insights(session: &Session, opts: &InsightsOptions) -> Result<Ses
     let mut failed = 0usize;
     let mut unknown = 0usize;
 
+    // A recorded start boundary per command: the split-marker producer
+    // emits an Auto chapter at the command's start (the command event
+    // itself carries the completion time).
+    let start_hints: Vec<Option<u64>> = {
+        let mut hints = Vec::new();
+        let mut hint = None;
+        for e in &events {
+            match e {
+                Event::Chapter { at_ms, source: ChapterSource::Auto, .. } => hint = Some(*at_ms),
+                Event::Command { .. } => hints.push(hint.take()),
+                _ => {}
+            }
+        }
+        hints
+    };
+
     for (i, ev) in commands.iter().enumerate() {
         let Event::Command { at_ms, seq, exit_code, command } = ev else {
             continue;
         };
-        // Estimate the runtime: gap to the next command, else to the last
-        // event, else unbounded. This includes idle time, so it is an
-        // estimate, never a measured duration.
-        // `commands` holds only Command events, so the next entry (or the
-        // session's last event for the final command) bounds the runtime.
-        // Idle time is folded in, so this is an estimate, never measured.
+        // Estimate the runtime: a recorded start boundary when there is
+        // one, else the gap to the next command or to the session's last
+        // event. This includes idle time, so it is an estimate, never a
+        // measured duration. The command's own completion timestamp is
+        // never used as its bound (that would fabricate a zero duration).
         let next_at = commands
             .get(i + 1)
             .and_then(|e| match e {
                 Event::Command { at_ms: na, .. } => Some(*na),
                 _ => None,
             })
-            .or(last_at);
-        let est = next_at.filter(|n| *n >= *at_ms).map(|n| n - at_ms);
+            .or(last_at.filter(|n| *n > *at_ms));
+        let est = match start_hints.get(i).copied().flatten() {
+            Some(start) if start <= *at_ms => Some(*at_ms - start),
+            _ => next_at.filter(|n| *n >= *at_ms).map(|n| n - *at_ms),
+        };
         let masked = apply_secret_policy(command, opts.secrets, &mut summary);
         let cmd_failed = *exit_code != -1 && *exit_code != 0;
         if *exit_code == 0 {
@@ -282,14 +300,16 @@ pub fn compare_insights(
     let mut newly_failed = Vec::new();
     let mut now_passing = Vec::new();
     for (text, code_b) in &rb {
-        if *code_b != 0
+        // -1 is "unknown", not a failure: only a known nonzero status
+        // counts, in both directions (session_insights agrees).
+        if *code_b > 0
             && let Some(code_a) = ra.get(text)
             && *code_a == 0
         {
             newly_failed.push(text.clone());
         } else if *code_b == 0
             && let Some(code_a) = ra.get(text)
-            && *code_a != 0
+            && *code_a > 0
         {
             now_passing.push(text.clone());
         }
@@ -431,6 +451,78 @@ mod tests {
             "the JSON carries the same comparison"
         );
         assert_eq!(j["a"]["schema"], "screendoc-insights-v1");
+        a.remove().ok();
+        b.remove().ok();
+    }
+
+    #[test]
+    fn the_last_command_is_not_bounded_by_itself() {
+        // A log that ends with a command (no later event): its runtime is
+        // unknown, never a fabricated zero.
+        let m = Meta {
+            id: new_session_id(),
+            lifecycle: None,
+            started_unix_ms: now_unix_ms(),
+            shell: None,
+            cwd: None,
+            mode: Mode::Wrapper,
+            video: false,
+            pane_target: None,
+            duration_ms: None,
+            title: None,
+            group: None,
+            event_schema: None,
+            git: None,
+        };
+        let s = Session::create(&m).unwrap();
+        s.append_event(&Event::Command {
+            at_ms: 100,
+            seq: 1,
+            exit_code: 0,
+            command: "only-command".into(),
+        })
+        .unwrap();
+        let ins = session_insights(&s, &InsightsOptions::default()).unwrap();
+        assert!(
+            ins.longest.is_empty(),
+            "no later event exists, so no runtime is claimed: {:?}",
+            ins.longest
+        );
+        s.remove().ok();
+    }
+
+    #[test]
+    fn a_recorded_start_chapter_bounds_the_runtime() {
+        let (s, _) = make_session(&[(0, "build")]);
+        // The split-marker shape: an Auto chapter at the start, the command
+        // at its completion.
+        s.append_event(&Event::Chapter {
+            at_ms: 100,
+            title: "build".into(),
+            source: ChapterSource::Auto,
+        })
+        .unwrap();
+        s.append_event(&Event::Command {
+            at_ms: 1500,
+            seq: 2,
+            exit_code: 0,
+            command: "build".into(),
+        })
+        .unwrap();
+        let ins = session_insights(&s, &InsightsOptions::default()).unwrap();
+        let o = ins.outcomes.iter().rev().find(|o| o.command == "build").unwrap();
+        assert_eq!(o.estimated_duration_ms, Some(1400), "completion - recorded start");
+        s.remove().ok();
+    }
+
+    #[test]
+    fn comparison_treats_unknown_exits_as_unknown() {
+        let (a, _) = make_session(&[(0, "build")]);
+        let (b, _) = make_session(&[(-1, "build")]);
+        let cmp = compare_insights(&a, &b, &InsightsOptions::default()).unwrap();
+        assert!(cmp.newly_failed.is_empty(), "unknown is not failed: {:?}", cmp.newly_failed);
+        let cmp = compare_insights(&b, &a, &InsightsOptions::default()).unwrap();
+        assert!(cmp.now_passing.is_empty(), "unknown is not passing: {:?}", cmp.now_passing);
         a.remove().ok();
         b.remove().ok();
     }

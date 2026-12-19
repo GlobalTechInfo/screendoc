@@ -125,20 +125,20 @@
   @media (prefers-reduced-motion: reduce) {
     * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
   }
-  /* Keyboard-shortcuts help dialog. */
-  #help {
+  /* Keyboard-shortcuts help dialog (#help is the toolbar button). */
+  #help-dialog {
     position: fixed; inset: 0; background: rgba(1, 4, 9, .7);
     display: flex; align-items: center; justify-content: center; z-index: 50;
   }
-  #help[hidden] { display: none; }
-  #help .card {
+  #help-dialog[hidden] { display: none; }
+  #help-dialog .card {
     background: #161b22; border: 1px solid #30363d; border-radius: 8px;
     padding: 18px 22px; min-width: 300px; max-width: 90vw; max-height: 85vh; overflow: auto;
   }
-  #help h2 { font-size: 14px; margin: 0 0 10px; }
-  #help dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; font-size: 12px; }
-  #help dt { color: #f0883e; font-family: inherit; }
-  #help dd { margin: 0; color: #8b949e; }
+  #help-dialog h2 { font-size: 14px; margin: 0 0 10px; }
+  #help-dialog dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; font-size: 12px; }
+  #help-dialog dt { color: #f0883e; font-family: inherit; }
+  #help-dialog dd { margin: 0; color: #8b949e; }
   #help-close { margin-top: 14px; background: #21262d; color: #e5e4e1;
     border: 1px solid #30363d; border-radius: 6px; padding: 6px 14px; cursor: pointer; font: inherit; }
   /* Clear states in the terminal pane. */
@@ -921,6 +921,7 @@
     buildList();
     writeUntil(0);
     updateUi(true);
+    applyPendingSeek();
     // A clear state when the session captured no terminal output at all:
     // a blank pane would read as "still loading".
     const hasOutput = cast.some((e) => e[1] === "o");
@@ -968,13 +969,14 @@
     shareBtn.addEventListener("click", () => {
       const secs = (curMs / 1000).toFixed(1).replace(/\.0$/, "");
       const url = location.origin + location.pathname + "?t=" + secs;
-      const done = () => {
+      copyText(url).then((ok) => {
+        if (!ok) {
+          shareBtn.title = "copy failed: " + url;
+          return;
+        }
         shareBtn.classList.add("copied");
         setTimeout(() => shareBtn.classList.remove("copied"), 1200);
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(url).then(done, done);
-      }
+      });
     });
   }
 
@@ -1028,8 +1030,11 @@
       .catch((e) => fail("failed to load session data: " + (e && e.message ? e.message : e)));
   }
 
-  // Apply the shared-time link (?t=seconds) once the data is loaded.
-  if (pendingSeek) {
+  // The shared-time link (?t=seconds) is applied by boot, once the cast
+  // (and therefore the duration) is loaded: seeking earlier clamps to 0.
+  function applyPendingSeek() {
+    if (!pendingSeek) return;
+    pendingSeek = false;
     seek(Math.min(pendingSeekMs, durationMs));
     announce("loaded at " + fmt(curMs));
   }
@@ -1040,6 +1045,15 @@
     if (e.key === "Escape" && !helpDialog.hidden) {
       toggleHelp(false);
       e.preventDefault();
+      return;
+    }
+    if (!helpDialog.hidden) {
+      // The modal owns the keyboard: keep focus on its close button, and
+      // never fall through to the player shortcuts behind it.
+      if (e.key === "Tab") {
+        e.preventDefault();
+        helpClose.focus();
+      }
       return;
     }
     if (e.target.closest && e.target.closest("select, input, textarea")) return;

@@ -94,9 +94,12 @@ wait is bounded (10 s) and the error says how long it waited.
 the lock file carries a generation marker; a fresh file without this
 build's marker may belong to a live v0.5.2-or-older process, and this
 build refuses to take its lock rather than risk interleaving. Stop the
-older process (or wait for it to finish) and retry. Do not run two
-screendoc versions against one store concurrently; upgrade every installed
-copy, and stop background hooks/automation, before switching versions.
+older process (or wait for it to finish) and retry. This detection is best
+effort: v0.5.2 creates its lock file before writing the holder token, and
+a lock file older than five minutes is treated as stale, so do not rely on
+it to find every older process. Do not run two screendoc versions against
+one store concurrently; upgrade every installed copy, and stop background
+hooks/automation, before switching versions.
 
 **`advisory locking failed … this filesystem may not support it`** - the
 store lives on a filesystem where advisory locks do not work (some
@@ -130,11 +133,16 @@ command's exit code (useful in CI). The recording itself is still saved.
 per machine home directory; copy `~/.screendoc/key` too.
 
 **How do I share a recording safely?** `screendoc share <id> --secret`
-does the whole loop: inspect, stage a copy, redact the copy, re-inspect it,
-and export only if it is clean - writing a manifest that proves the
-original was untouched. Manual route: `screendoc inspect <id>`, then
-redact, then export (Markdown/JSON mask known secrets; the HTML player and
-cast contain the text as recorded). See
+starts the guided loop: it inspects the session and prints the findings
+(masked). If it finds anything, review them, then confirm with
+`screendoc share <id> --secret --yes`: it stages a copy, redacts the copy,
+re-inspects it, and exports only if it is clean - writing a manifest that
+records the source digests so you can verify the original was untouched
+(the manifest is verification input, not proof: compare the digests with
+the original files yourself). Manual route: `screendoc inspect <id>`,
+then redact, then export (Markdown/JSON mask known secrets; the HTML
+player and cast contain the text as recorded). Masking is best effort:
+review the exports before publishing them. See
 [security-and-privacy.md](security-and-privacy.md).
 
 **Can I get a video without ffmpeg?** No - video encoding needs ffmpeg.

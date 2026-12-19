@@ -1576,27 +1576,25 @@ pub(crate) fn with_session_lock_timeout<T>(
     wait: std::time::Duration,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    // One deadline bounds the whole wait: the in-process gate and the OS
+    // lock share it, so the total never exceeds the requested bound.
+    let deadline = std::time::Instant::now() + wait;
     // Threads of this process first (the OS lock is per process on Windows).
-    // The gate must respect the same wait bound as the OS lock: on Windows a
-    // blocked thread would otherwise wait indefinitely behind another thread.
     let gate = process_gate(dir);
-    let _in_process = {
-        let deadline = std::time::Instant::now() + wait;
-        loop {
-            match gate.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(CoreError::Other(format!(
-                            "session {} is locked by another operation in this process; \
-                             waited {}s acquiring it",
-                            dir.display(),
-                            wait.as_secs()
-                        )));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+    let _in_process = loop {
+        match gate.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(CoreError::Other(format!(
+                        "session {} is locked by another operation in this process; \
+                         waited {}s acquiring it",
+                        dir.display(),
+                        wait.as_secs()
+                    )));
                 }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
     };
@@ -1616,20 +1614,7 @@ pub(crate) fn with_session_lock_timeout<T>(
         }
         fs::remove_dir_all(&path)?;
     }
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)?
-    };
-    #[cfg(not(unix))]
-    let file =
-        fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+    let file = open_lock_file(&path)?;
 
     // Mixed-version guard: a *fresh* lock file that does not carry our marker
     // may belong to a live v0.5.2-or-older process (its lock was the file's
@@ -1649,7 +1634,6 @@ pub(crate) fn with_session_lock_timeout<T>(
         }
     }
 
-    let deadline = std::time::Instant::now() + wait;
     let lock = loop {
         match sdoc_winacl::try_lock(&file) {
             // An OS failure (e.g. an advisory lock unsupported on this
@@ -1677,15 +1661,53 @@ pub(crate) fn with_session_lock_timeout<T>(
             }
         }
     };
-    // Our marker tells a future (or older) reader who holds the lock.
-    {
+    // Our marker tells a future (or older) reader who holds the lock. A
+    // failed write must not leave a partial marker behind (the next
+    // acquisition would mistake it for a foreign lock).
+    let marker = format!("{LOCK_MARKER} pid={} since={}", std::process::id(), now_unix_ms());
+    let written = (|| -> std::io::Result<()> {
         use std::io::{Seek as _, SeekFrom, Write as _};
         let mut f = lock.file();
-        let _ = f.set_len(0);
-        let _ = f.seek(SeekFrom::Start(0));
-        let _ = write!(f, "{LOCK_MARKER} pid={} since={}", std::process::id(), now_unix_ms());
+        f.set_len(0)?;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(marker.as_bytes())
+    })();
+    if let Err(e) = written {
+        let _ = lock.file().set_len(0);
+        return Err(CoreError::Other(format!(
+            "session {}: failed to write the lock marker: {e}",
+            dir.display()
+        )));
     }
     f()
+}
+
+/// Open (creating if needed) a lock file for reading and writing, never
+/// through a symlink: a planted link would make the marker write clobber
+/// its target.
+fn open_lock_file(path: &Path) -> Result<fs::File> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(CoreError::Other(format!(
+            "refusing to use {}: it is a symlink, not a lock file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file =
+        fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    Ok(file)
 }
 
 /// Replace `path` with `contents`, owner-only, atomically and never
@@ -1825,12 +1847,13 @@ pub fn lock_selftest() -> Result<()> {
         return Ok(());
     }
     let probe = root.join(".lock-selftest");
-    let file =
-        fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&probe)?;
+    let file = open_lock_file(&probe)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&probe, fs::Permissions::from_mode(0o600));
+        // Through the checked handle, never through a path that could be
+        // swapped for a symlink.
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
     let lock = match sdoc_winacl::try_lock(&file)? {
         Some(lock) => lock,
@@ -2546,6 +2569,11 @@ mod tests {
             std::env::var("SDOC_LOCK_HOLD_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
         if mode == "hold" || mode == "crash" {
             with_session_lock_timeout(&dir, std::time::Duration::from_secs(5), || {
+                // A separate ready file: on Windows the held lock makes the
+                // lock file itself unreadable to the parent.
+                if let Some(ready) = std::env::var_os("SDOC_LOCK_READY") {
+                    let _ = fs::write(ready, std::process::id().to_string());
+                }
                 std::thread::sleep(std::time::Duration::from_secs(hold_secs));
                 if mode == "crash" {
                     std::process::abort();
@@ -2563,20 +2591,21 @@ mod tests {
             .env("SDOC_LOCK_CHILD", mode)
             .env("SDOC_LOCK_DIR", dir)
             .env("SDOC_LOCK_HOLD_SECS", hold_secs.to_string())
+            .env("SDOC_LOCK_READY", dir.join(".lock-child-ready"))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("spawn lock child")
     }
 
-    /// Wait until `holder_pid` is recorded in the lock-file marker, i.e.
-    /// the child actually holds the advisory lock.
+    /// Wait until `holder_pid` is recorded in the ready file, i.e. the
+    /// child actually holds the advisory lock. (The lock file itself is
+    /// unreadable while it is held on Windows.)
     fn wait_for_lock_holder(dir: &Path, holder_pid: u32, limit: std::time::Duration) {
-        let lock = dir.join(".session.lock");
-        let needle = format!("pid={holder_pid}");
+        let ready = dir.join(".lock-child-ready");
         let start = std::time::Instant::now();
         while start.elapsed() < limit {
-            if fs::read_to_string(&lock).is_ok_and(|c| c.contains(&needle)) {
+            if fs::read_to_string(&ready).is_ok_and(|c| c.trim() == holder_pid.to_string()) {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -2585,11 +2614,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
-    // Cross-process hold timing: flock makes the holder's lock visible to a
-    // second process deterministically. Windows LockFileEx needs its own
-    // runner to validate the same timing, so the in-process tests below
-    // cover the gate and timeout there.
     fn lock_holder_releases_waiter_proceeds() -> Result<()> {
         let s = Session::create(&test_meta())?;
         let dir = s.dir().to_path_buf();
@@ -2621,7 +2645,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn lock_timeout_is_bounded_and_actionable() -> Result<()> {
         let s = Session::create(&test_meta())?;
         let dir = s.dir().to_path_buf();
@@ -2769,15 +2792,35 @@ mod tests {
     fn foreign_lock_holder_scan() -> Result<()> {
         let s = Session::create(&test_meta())?;
         let lock = s.dir().join(".session.lock");
+        // The store is shared with parallel tests: assert only on this
+        // session's entries, never on the global set.
+        let mine = |id: &str| -> Vec<ForeignLockHolder> {
+            foreign_lock_holders().into_iter().filter(|f| f.session_id == id).collect()
+        };
         // Ours or empty: never reported.
         with_session_lock(s.dir(), || Ok(())).expect("take the lock");
-        assert!(foreign_lock_holders().is_empty(), "our own marker must not be foreign");
+        assert!(mine(s.id()).is_empty(), "our own marker must not be foreign");
         // A foreign-generation file is reported while fresh…
         fs::write(&lock, "123-456-hook-abcd")?;
-        let f = foreign_lock_holders();
+        let f = mine(s.id());
         assert_eq!(f.len(), 1, "{f:?}");
-        assert_eq!(f[0].session_id, s.id());
         assert!(f[0].may_be_active, "a fresh foreign file is active");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlinked_lock_file_is_refused() -> Result<()> {
+        let s = Session::create(&test_meta())?;
+        let target = s.dir().join("not-a-lock");
+        fs::write(&target, "precious")?;
+        let lock = s.dir().join(".session.lock");
+        std::os::unix::fs::symlink(&target, &lock)?;
+        let err = with_session_lock(s.dir(), || Ok(())).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&target)?, "precious", "the link target is untouched");
+        fs::remove_file(&lock)?;
         s.remove()?;
         Ok(())
     }

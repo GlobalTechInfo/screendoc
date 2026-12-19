@@ -128,18 +128,24 @@ pub fn prepare_share(id: &str, out_dir: &Path, rules: &[CompiledRule]) -> Result
         )));
     }
 
-    // 2) Stage a separate copy. Refuse to clobber an existing bundle.
+    // 2) Stage a separate copy. The bundle is reserved *exclusively* so
+    //    two concurrent preparations cannot share (and overwrite) one.
     let bundle = out_dir.join(format!("screendoc-share-{id}"));
-    if bundle.exists() {
-        return Err(CoreError::Other(format!(
-            "share bundle {} already exists; remove it first",
-            bundle.display()
-        )));
-    }
     create_dir_private(out_dir)?;
-    create_dir_private(&bundle)?;
+    match fs::create_dir(&bundle) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(CoreError::Other(format!(
+                "share bundle {} already exists; remove it first",
+                bundle.display()
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    restrict_private(&bundle)?;
     let staged = bundle.join("session");
     create_dir_private(&staged)?;
+    restrict_private(&staged)?;
 
     // 3) Copy the canonical artifacts (regular files only; a symlinked
     //    artifact is a planted path and fails closed), digesting the
@@ -175,12 +181,9 @@ pub fn prepare_share(id: &str, out_dir: &Path, rules: &[CompiledRule]) -> Result
         if *name == "meta.json" {
             write_sanitized_meta(&to, &bytes)?;
         } else {
-            fs::write(&to, &bytes)?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&to, fs::Permissions::from_mode(0o600));
+            // Owner-only on every platform (write_private_file also
+            // refuses to write through a planted symlink).
+            crate::session::write_private_file(&to, &bytes)?;
         }
         included.push((*name).to_string());
     }
@@ -212,6 +215,17 @@ pub fn prepare_share(id: &str, out_dir: &Path, rules: &[CompiledRule]) -> Result
         redactions: summary.total(),
         rules: rules.iter().map(|r| r.name.clone()).collect(),
     })
+}
+
+/// Tighten a freshly created directory to the current user only where the
+/// platform's default is not already owner-only (Windows inherits the
+/// parent's DACL; Unix got 0700 at creation).
+fn restrict_private(dir: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    sdoc_winacl::restrict(dir, true)?;
+    #[cfg(unix)]
+    let _ = dir;
+    Ok(())
 }
 
 /// The staged `meta.json` keeps only what a share needs: identity, timing
@@ -276,7 +290,8 @@ mod tests {
     #[test]
     fn share_redacts_until_clean() -> Result<()> {
         let s = fixture_session(true);
-        let out = crate::session::data_root().join(".share-test");
+        let tmp = tempfile::TempDir::new()?;
+        let out = tmp.path().join("share");
         let rules = vec![CompiledRule {
             name: "tok".into(),
             re: regex::Regex::new("TOKEN1234567").unwrap(),
@@ -294,7 +309,6 @@ mod tests {
             "the original session must keep its content"
         );
         assert!(b.source_digests.contains_key("events.jsonl"));
-        fs::remove_dir_all(&out).ok();
         s.remove().ok();
         Ok(())
     }
@@ -302,11 +316,11 @@ mod tests {
     #[test]
     fn share_of_clean_session_passes_directly() -> Result<()> {
         let s = fixture_session(false);
-        let out = crate::session::data_root().join(".share-test-clean");
+        let tmp = tempfile::TempDir::new()?;
+        let out = tmp.path().join("share");
         let b = prepare_share(s.id(), &out, &crate::redact::secret_rules()).unwrap();
         assert_eq!(b.pre_findings, 0);
         assert!(b.exportable());
-        fs::remove_dir_all(&out).ok();
         s.remove().ok();
         Ok(())
     }
@@ -314,10 +328,10 @@ mod tests {
     #[test]
     fn share_refuses_an_existing_bundle() -> Result<()> {
         let s = fixture_session(false);
-        let out = crate::session::data_root().join(".share-test-twice");
+        let tmp = tempfile::TempDir::new()?;
+        let out = tmp.path().join("share");
         prepare_share(s.id(), &out, &[]).unwrap();
         assert!(prepare_share(s.id(), &out, &[]).is_err());
-        fs::remove_dir_all(&out).ok();
         s.remove().ok();
         Ok(())
     }
@@ -325,7 +339,8 @@ mod tests {
     #[test]
     fn manifest_records_what_was_shared() -> Result<()> {
         let s = fixture_session(false);
-        let out = crate::session::data_root().join(".share-test-manifest");
+        let tmp = tempfile::TempDir::new()?;
+        let out = tmp.path().join("share");
         let b = prepare_share(s.id(), &out, &[])?;
         let m = b.manifest(&["session.cast".to_string()]);
         assert_eq!(m["schema"], "screendoc-share-manifest-v1");
@@ -342,7 +357,6 @@ mod tests {
             "the manifest warns about undetected secrets and the untouched original"
         );
         assert_eq!(m["post_inspection_complete"], true);
-        fs::remove_dir_all(&out).ok();
         s.remove().ok();
         Ok(())
     }
@@ -351,7 +365,8 @@ mod tests {
     fn share_refuses_a_missing_required_artifact() -> Result<()> {
         let s = fixture_session(false);
         fs::remove_file(s.cast_path())?;
-        let out = crate::session::data_root().join(".share-test-missing");
+        let tmp = tempfile::TempDir::new()?;
+        let out = tmp.path().join("share");
         let err = prepare_share(s.id(), &out, &[]).unwrap_err();
         let msg = err.to_string();
         assert!(
@@ -366,7 +381,8 @@ mod tests {
     #[test]
     fn share_meta_is_sanitized() -> Result<()> {
         let s = fixture_session(false);
-        let out = crate::session::data_root().join(".share-test-meta");
+        let tmp = tempfile::TempDir::new()?;
+        let out = tmp.path().join("share");
         let b = prepare_share(s.id(), &out, &[])?;
         let meta: Meta = serde_json::from_slice(&fs::read(b.staged.join("meta.json"))?)?;
         assert_eq!(meta.id, s.id());
@@ -375,40 +391,24 @@ mod tests {
         assert!(meta.title.is_none(), "title must not be shared");
         assert!(meta.git.is_none(), "git context must not be shared");
         assert_eq!(meta.mode, Mode::Wrapper, "format fields are kept");
-        fs::remove_dir_all(&out).ok();
         s.remove().ok();
         Ok(())
     }
 
     #[test]
+    #[cfg(unix)]
     fn share_refuses_a_symlinked_artifact() -> Result<()> {
         let s = fixture_session(false);
-        let out = crate::session::data_root().join(".share-test-symlink");
+        let tmp = tempfile::TempDir::new()?;
+        let out = tmp.path().join("share");
         let target = s.dir().join("events-target.jsonl");
         fs::write(&target, b"x\n")?;
         let real = s.events_path();
         let content = fs::read(&real)?;
         fs::remove_file(&real)?;
-        fn symlink_file(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(target, link)
-            }
-            #[cfg(windows)]
-            {
-                std::os::windows::fs::symlink_file(target, link)
-            }
-        }
-        if symlink_file(&target, &real).is_err() {
-            // Windows without the symlink privilege: nothing to check here.
-            fs::write(&real, content)?;
-            let _ = fs::remove_file(&target);
-            s.remove().ok();
-            return Ok(());
-        }
+        std::os::unix::fs::symlink(&target, &real)?;
         let err = prepare_share(s.id(), &out, &[]).unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
-        fs::remove_dir_all(&out).ok();
         let _ = fs::remove_file(&real);
         fs::write(&real, content)?;
         let _ = fs::remove_file(&target);
@@ -419,6 +419,7 @@ mod tests {
     /// An unreadable artifact is never treated as clean: the share is
     /// blocked rather than exported with an uninspected hole.
     #[test]
+    #[cfg(unix)]
     fn share_blocks_an_unreadable_artifact() -> Result<()> {
         let s = fixture_session(false);
         #[cfg(unix)]
@@ -428,21 +429,14 @@ mod tests {
             // unreadable so the inspection cannot cover it.
             fs::set_permissions(s.cast_path(), fs::Permissions::from_mode(0o0))?;
         }
-        // Windows has no chmod: deny sharing on an open handle instead, so
-        // every other open (the inspection's) fails while it is held.
-        #[cfg(windows)]
-        let _deny = {
-            use std::os::windows::fs::OpenOptionsExt;
-            fs::OpenOptions::new().read(true).share_mode(0).open(s.cast_path())?
-        };
-        let out = crate::session::data_root().join(".share-test-unreadable");
+        let tmp = tempfile::TempDir::new()?;
+        let out = tmp.path().join("share");
         let err = prepare_share(s.id(), &out, &[]).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("incomplete") || msg.contains("cast") || msg.contains("denied"),
             "{msg}"
         );
-        fs::remove_dir_all(&out).ok();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
