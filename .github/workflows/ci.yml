@@ -228,8 +228,12 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
-      - name: brew style the formula
-        run: brew style packaging/homebrew/screendoc.rb
+      - name: brew style the formula (as installed from a tap)
+        run: |
+          brew tap-new --no-git local/screendoc
+          tap="$(brew --repository local/screendoc)"
+          cp packaging/homebrew/screendoc.rb "$tap/Formula/"
+          brew style "$tap/Formula/screendoc.rb"
       - name: formula URLs and checksums match the published release assets
         run: |
           F=packaging/homebrew/screendoc.rb

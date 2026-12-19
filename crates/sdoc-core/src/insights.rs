@@ -424,6 +424,13 @@ mod tests {
             "build was fixed in b: {:?}",
             cmp.now_passing
         );
+        let j = cmp.to_json();
+        assert_eq!(j["schema"], "screendoc-insights-compare-v1");
+        assert!(
+            j["newly_failed"].as_array().is_some_and(|a| !a.is_empty()),
+            "the JSON carries the same comparison"
+        );
+        assert_eq!(j["a"]["schema"], "screendoc-insights-v1");
         a.remove().ok();
         b.remove().ok();
     }

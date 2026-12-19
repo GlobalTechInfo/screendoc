@@ -495,4 +495,45 @@ mod tests {
             lan.addr
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn player_data_assets_and_error_responses() {
+        let meta = new_meta(Some("asset fixture"));
+        let session = Session::create(&meta).expect("create");
+        session
+            .write_cast_text("{\"version\":2,\"width\":40,\"height\":8}\n[0.0, \"o\", \"hi\"]\n")
+            .expect("cast");
+        session
+            .append_event(&Event::Command { at_ms: 1, seq: 1, exit_code: 0, command: "ls".into() })
+            .expect("cmd");
+        let server = browse_server(&BrowseOptions { port: 0, lan: false }).await.expect("bind");
+        let addr = server.addr;
+        let id = session.id().to_string();
+
+        // The scoped player's data endpoints.
+        for path in [
+            format!("/player/{id}/cast"),
+            format!("/player/{id}/events"),
+            format!("/player/{id}/meta"),
+        ] {
+            let res = get(addr, &path);
+            assert!(res.contains("200"), "{path}: {}", &res[..res.len().min(80)]);
+        }
+        // Every static asset the page references.
+        for path in ["/browse.css", "/browse.js", "/xterm.js", "/xterm.css", "/addon-fit.js"] {
+            let res = get(addr, path);
+            assert!(res.contains("200"), "{path}: {}", &res[..res.len().min(80)]);
+        }
+        // Unknown session and unknown route are clean errors, not hangs.
+        let res = get(addr, "/api/sessions/does-not-exist");
+        assert!(res.contains("404"), "{}", &res[..res.len().min(80)]);
+        let res = get(addr, "/no/such/page");
+        assert!(res.contains("404"), "{}", &res[..res.len().min(80)]);
+        // A malformed filter value is a client error; valid ones narrow.
+        let res = get(addr, "/api/sessions?mode=nonsense");
+        assert!(res.contains("400"), "{}", &res[..res.len().min(80)]);
+        let res = get(addr, "/api/sessions?mode=wrapper&encrypted=false&sort=oldest");
+        assert!(res.contains("200"), "{}", &res[..res.len().min(80)]);
+        session.remove().ok();
+    }
 }

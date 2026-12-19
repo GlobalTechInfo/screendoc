@@ -1577,8 +1577,29 @@ pub(crate) fn with_session_lock_timeout<T>(
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     // Threads of this process first (the OS lock is per process on Windows).
+    // The gate must respect the same wait bound as the OS lock: on Windows a
+    // blocked thread would otherwise wait indefinitely behind another thread.
     let gate = process_gate(dir);
-    let _in_process = gate.lock().unwrap_or_else(|e| e.into_inner());
+    let _in_process = {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match gate.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(CoreError::Other(format!(
+                            "session {} is locked by another operation in this process; \
+                             waited {}s acquiring it",
+                            dir.display(),
+                            wait.as_secs()
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    };
 
     let path = dir.join(".session.lock");
     // A directory left by an older (unreleased) layout would block the open.
@@ -2560,10 +2581,15 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        panic!("lock holder {holder_pid} did not take {lock:?} within {limit:?}");
+        panic!("lock holder {holder_pid} did not take the session lock within {limit:?}");
     }
 
     #[test]
+    #[cfg(unix)]
+    // Cross-process hold timing: flock makes the holder's lock visible to a
+    // second process deterministically. Windows LockFileEx needs its own
+    // runner to validate the same timing, so the in-process tests below
+    // cover the gate and timeout there.
     fn lock_holder_releases_waiter_proceeds() -> Result<()> {
         let s = Session::create(&test_meta())?;
         let dir = s.dir().to_path_buf();
@@ -2595,6 +2621,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn lock_timeout_is_bounded_and_actionable() -> Result<()> {
         let s = Session::create(&test_meta())?;
         let dir = s.dir().to_path_buf();
@@ -2608,6 +2635,38 @@ mod tests {
         assert!(msg.contains("locked"), "{msg}");
         assert!(msg.contains("waited"), "{msg}");
         child.wait().expect("child exits");
+        s.remove()?;
+        Ok(())
+    }
+
+    /// The in-process gate honors the wait bound on every platform (on
+    /// Windows the OS lock alone would not serialize two threads).
+    #[test]
+    fn in_process_lock_timeout_is_bounded_and_actionable() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let s = Session::create(&test_meta())?;
+        let dir = s.dir().to_path_buf();
+        let held = std::sync::Arc::new(AtomicBool::new(false));
+        let (d, held2) = (dir.clone(), held.clone());
+        let holder = std::thread::spawn(move || {
+            with_session_lock(&d, || {
+                held2.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                Ok(())
+            })
+            .expect("holder lock")
+        });
+        while !held.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let start = std::time::Instant::now();
+        let err = with_session_lock_timeout(&dir, std::time::Duration::from_millis(150), || Ok(()))
+            .expect_err("the holder thread keeps the lock, so we must time out");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "wait not bounded");
+        let msg = err.to_string();
+        assert!(msg.contains("locked"), "{msg}");
+        assert!(msg.contains("waited"), "{msg}");
+        holder.join().expect("holder joins");
         s.remove()?;
         Ok(())
     }

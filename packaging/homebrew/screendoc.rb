@@ -8,8 +8,8 @@ class Screendoc < Formula
   version "0.5.2"
 
   livecheck do
-    url "https://api.github.com/repos/GlobalTechInfo/screendoc/releases/latest"
-    regex(/v?([0-9]+\.[0-9]+\.[0-9]+)/i)
+    url :stable
+    strategy :github_latest
   end
 
   on_macos do
@@ -23,7 +23,7 @@ class Screendoc < Formula
   end
 
   on_linux do
-    if Hardware::CPU.aarch64?
+    if Hardware::CPU.arm?
       url "https://github.com/GlobalTechInfo/screendoc/releases/download/v#{version}/screendoc-aarch64-unknown-linux-gnu.tar.gz"
       sha256 "1642ca2e3930aa23f37fb82a01f81058c3b04f7b7d7f9be47b2d81e9ad29aaa7"
     else

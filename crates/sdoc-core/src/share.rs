@@ -323,6 +323,47 @@ mod tests {
     }
 
     #[test]
+    fn manifest_records_what_was_shared() -> Result<()> {
+        let s = fixture_session(false);
+        let out = crate::session::data_root().join(".share-test-manifest");
+        let b = prepare_share(s.id(), &out, &[])?;
+        let m = b.manifest(&["session.cast".to_string()]);
+        assert_eq!(m["schema"], "screendoc-share-manifest-v1");
+        assert_eq!(m["session"], s.id());
+        assert!(m["included"].as_array().is_some_and(|a| !a.is_empty()));
+        let excluded = m["excluded"].to_string();
+        assert!(excluded.contains("encryption key"), "the key is never shared: {excluded}");
+        assert!(m["source_digests"]["meta.json"].is_string());
+        assert!(m["source_digests"]["events.jsonl"].is_string());
+        assert_eq!(m["exports"][0], "session.cast");
+        assert_eq!(
+            m["warnings"].as_array().map(Vec::len),
+            Some(2),
+            "the manifest warns about undetected secrets and the untouched original"
+        );
+        assert_eq!(m["post_inspection_complete"], true);
+        fs::remove_dir_all(&out).ok();
+        s.remove().ok();
+        Ok(())
+    }
+
+    #[test]
+    fn share_refuses_a_missing_required_artifact() -> Result<()> {
+        let s = fixture_session(false);
+        fs::remove_file(s.cast_path())?;
+        let out = crate::session::data_root().join(".share-test-missing");
+        let err = prepare_share(s.id(), &out, &[]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("required artifact") || msg.contains("incomplete") || msg.contains("cast"),
+            "{msg}"
+        );
+        assert!(!out.exists(), "nothing is staged when the source is incomplete");
+        s.remove().ok();
+        Ok(())
+    }
+
+    #[test]
     fn share_meta_is_sanitized() -> Result<()> {
         let s = fixture_session(false);
         let out = crate::session::data_root().join(".share-test-meta");
@@ -348,8 +389,23 @@ mod tests {
         let real = s.events_path();
         let content = fs::read(&real)?;
         fs::remove_file(&real)?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &real)?;
+        fn symlink_file(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link)
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(target, link)
+            }
+        }
+        if symlink_file(&target, &real).is_err() {
+            // Windows without the symlink privilege: nothing to check here.
+            fs::write(&real, content)?;
+            let _ = fs::remove_file(&target);
+            s.remove().ok();
+            return Ok(());
+        }
         let err = prepare_share(s.id(), &out, &[]).unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         fs::remove_dir_all(&out).ok();
@@ -372,6 +428,13 @@ mod tests {
             // unreadable so the inspection cannot cover it.
             fs::set_permissions(s.cast_path(), fs::Permissions::from_mode(0o0))?;
         }
+        // Windows has no chmod: deny sharing on an open handle instead, so
+        // every other open (the inspection's) fails while it is held.
+        #[cfg(windows)]
+        let _deny = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).share_mode(0).open(s.cast_path())?
+        };
         let out = crate::session::data_root().join(".share-test-unreadable");
         let err = prepare_share(s.id(), &out, &[]).unwrap_err();
         let msg = err.to_string();

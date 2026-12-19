@@ -571,4 +571,77 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn filter_values_parse_and_directories_open() {
+        assert_eq!(parse_mode("wrapper").unwrap(), Mode::Wrapper);
+        assert!(parse_mode("not-a-mode").is_err(), "unknown modes are an error");
+        assert_eq!(parse_lifecycle("finalized").unwrap(), Lifecycle::Finalized);
+        assert!(parse_lifecycle("not-a-state").is_err(), "unknown states are an error");
+        assert!(store_sessions_dir().ends_with("sessions"));
+        let t = unique();
+        let (id, _) = tagged(false, &t);
+        let dir = Session::open(&id).unwrap().dir().to_path_buf();
+        assert_eq!(open_session_dir(&dir).unwrap().id(), id);
+        Session::open(&id).ok().map(|s| s.remove().ok());
+    }
+
+    #[test]
+    fn list_filters_by_state_and_sorts_oldest_first() {
+        let t = unique();
+        let (id, _) = tagged(false, &t);
+        let page = list_sessions(&ListOptions {
+            q: Some(t.clone()),
+            sort: SortOrder::Oldest,
+            page_size: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(page.page_size, 1, "a page size of 0 clamps to 1");
+        let state = page.items[0].state;
+        let page = list_sessions(&ListOptions {
+            q: Some(t.clone()),
+            status: Some(state),
+            sort: SortOrder::Oldest,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(page.items.iter().all(|s| s.state == state));
+        assert!(page.items.iter().any(|s| s.id == id));
+        Session::open(&id).ok().map(|s| s.remove().ok());
+    }
+
+    #[test]
+    fn search_ignores_empty_needles_and_honors_only() {
+        let r = search("", None).unwrap();
+        assert!(r.hits.is_empty() && r.skipped.is_empty(), "an empty needle matches nothing");
+        let t = unique();
+        let (keep, _) = tagged(false, &t);
+        let (skip, _) = tagged(false, &t);
+        for id in [&keep, &skip] {
+            Session::open(id)
+                .unwrap()
+                .append_event(&Event::Command {
+                    at_ms: 1,
+                    seq: 1,
+                    command: format!("run {t}"),
+                    exit_code: 0,
+                })
+                .unwrap();
+        }
+        let res = search(&t, Some(&keep)).unwrap();
+        assert!(!res.hits.is_empty());
+        assert!(res.hits.iter().all(|h| h.session == keep), "{:?}", res.hits);
+        for id in [keep, skip] {
+            Session::open(&id).ok().map(|s| s.remove().ok());
+        }
+    }
+
+    #[test]
+    fn excerpt_is_char_safe_at_multibyte_boundaries() {
+        let hay = format!("{}needle{}", "é".repeat(30), "ü".repeat(30));
+        let e = excerpt(&hay, "needle");
+        assert!(e.contains("needle"), "{e}");
+        assert!(e.starts_with('…') && e.ends_with('…'), "{e}");
+    }
 }

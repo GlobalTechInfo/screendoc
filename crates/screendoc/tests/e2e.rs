@@ -2299,6 +2299,64 @@ fn machine_output_json_for_import_and_prune() {
     assert_eq!(run_cli(&["screendoc", "prune", "--older-than", "100000d", "--json"]), 0);
 }
 
+/// The v0.6.0 commands end to end: insights (single, JSON, pair,
+/// Markdown), guided render (suggest + goal) and Safe Share.
+#[test]
+fn insights_guided_render_and_share_roundtrip() {
+    let _g = lock();
+    let a = run_and_capture(&["screendoc", "record", "--size", "30x4", "echo", "one"]);
+    let b = run_and_capture(&["screendoc", "record", "--size", "30x4", "echo", "two"]);
+    let (id_a, id_b) = (a.id().to_string(), b.id().to_string());
+
+    assert_eq!(run_cli(&["screendoc", "insights", &id_a]), 0);
+    assert_eq!(run_cli(&["screendoc", "insights", &id_a, "--json"]), 0);
+    assert_eq!(run_cli(&["screendoc", "insights", &id_a, "--b", &id_b]), 0);
+    let md = std::env::temp_dir().join(format!("insights-{}-{id_a}.md", std::process::id()));
+    assert_eq!(
+        run_cli(&[
+            "screendoc",
+            "insights",
+            &id_a,
+            "--b",
+            &id_b,
+            "--markdown",
+            md.to_str().unwrap()
+        ]),
+        0
+    );
+    assert!(std::fs::read_to_string(&md).expect("markdown written").contains('#'));
+    let _ = std::fs::remove_file(&md);
+
+    assert_eq!(run_cli(&["screendoc", "render", &id_a, "--suggest"]), 0);
+    let out = std::env::temp_dir().join(format!("goal-{}-{id_a}", std::process::id()));
+    assert_eq!(
+        run_cli(&[
+            "screendoc",
+            "render",
+            &id_a,
+            "--goal",
+            "cast",
+            "--web",
+            "--out",
+            out.to_str().unwrap()
+        ]),
+        0
+    );
+    assert!(
+        std::fs::read_dir(&out).expect("output dir").next().is_some(),
+        "a goal renders at least one artifact"
+    );
+    let _ = std::fs::remove_dir_all(&out);
+
+    let share = std::env::temp_dir().join(format!("share-{}-{id_a}", std::process::id()));
+    assert_eq!(
+        run_cli(&["screendoc", "share", &id_a, "--out", share.to_str().unwrap(), "--yes"]),
+        0
+    );
+    assert!(share.join(format!("screendoc-share-{id_a}")).exists(), "bundle staged");
+    let _ = std::fs::remove_dir_all(&share);
+}
+
 /// Run `import --json` and return the printed session id.
 fn run_cli_capture_id(argv: &[&str]) -> String {
     // The in-process harness swallows stdout; instead, diff the session list.
