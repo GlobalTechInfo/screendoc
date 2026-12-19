@@ -123,7 +123,7 @@ pub struct ListPage {
 pub fn list_sessions(opts: &ListOptions) -> Result<ListPage> {
     let page_size = opts.page_size.clamp(1, MAX_PAGE_SIZE);
     let page = opts.page.clamp(1, u32::MAX);
-    let needle = opts.q.as_deref().map(|q| q.to_ascii_lowercase()).filter(|q| !q.is_empty());
+    let needle = opts.q.as_deref().map(|q| q.to_lowercase()).filter(|q| !q.is_empty());
 
     let metas = Session::list()?;
     let mut rows: Vec<SessionSummary> =
@@ -148,9 +148,8 @@ pub fn list_sessions(opts: &ListOptions) -> Result<ListPage> {
                 s.shell.as_deref().unwrap_or(""),
                 s.git_repo.as_deref().unwrap_or(""),
             ]
-            .join("\u{1}")
-            .to_ascii_lowercase();
-            hay.contains(needle.as_str())
+            .join("\u{1}");
+            ci_find(&hay, needle).is_some()
         });
     }
 
@@ -268,7 +267,7 @@ pub struct SearchResult {
 /// `search` uses; the difference is that this returns structured hits
 /// instead of printing them.
 pub fn search(query: &str, only: Option<&str>) -> Result<SearchResult> {
-    let needle = query.to_ascii_lowercase();
+    let needle = query.to_lowercase();
     if needle.is_empty() {
         return Ok(SearchResult { hits: Vec::new(), skipped: Vec::new() });
     }
@@ -296,7 +295,7 @@ pub fn search(query: &str, only: Option<&str>) -> Result<SearchResult> {
             Ok(events) => {
                 for e in &events {
                     if let Event::Command { at_ms, command, .. } = e
-                        && command.to_ascii_lowercase().contains(&needle)
+                        && ci_find(command, &needle).is_some()
                     {
                         hits.push(SearchHit {
                             kind: "command",
@@ -312,7 +311,7 @@ pub fn search(query: &str, only: Option<&str>) -> Result<SearchResult> {
         if m.video {
             match sess.read_cast_text() {
                 Ok(cast) => {
-                    if cast.to_ascii_lowercase().contains(&needle) {
+                    if ci_find(&cast, &needle).is_some() {
                         // Mask the whole text *before* truncating: an
                         // excerpt cut first can hide the context the
                         // detectors need. Matching above stays raw.
@@ -335,10 +334,31 @@ pub fn search(query: &str, only: Option<&str>) -> Result<SearchResult> {
     Ok(SearchResult { hits, skipped })
 }
 
+/// Case-insensitive substring search that returns the match start as a
+/// byte offset into `hay` (Unicode-aware: lowercasing can change lengths,
+/// so the offset is mapped back to the original text).
+fn ci_find(hay: &str, needle_lower: &str) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    let mut low = String::with_capacity(hay.len());
+    // offsets[i] = the byte offset in `hay` of lowercased byte i.
+    let mut offsets: Vec<usize> = Vec::with_capacity(hay.len());
+    for (i, ch) in hay.char_indices() {
+        for lc in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let enc = lc.encode_utf8(&mut buf);
+            offsets.extend(std::iter::repeat_n(i, enc.len()));
+            low.push_str(enc);
+        }
+    }
+    let pos = low.find(needle_lower)?;
+    offsets.get(pos).copied()
+}
+
 /// A short, context-padded excerpt around the first match (char-safe).
 pub fn excerpt(hay: &str, needle: &str) -> String {
-    let hay_low = hay.to_ascii_lowercase();
-    let start = hay_low.find(needle).unwrap_or(0);
+    let start = ci_find(hay, needle).unwrap_or(0);
     let lo = start.saturating_sub(20);
     let hi = (start + needle.len() + 40).min(hay.len());
     let (lo, hi) = (floor_char_boundary(hay, lo), ceil_char_boundary(hay, hi));
@@ -711,6 +731,17 @@ mod tests {
         assert!(out.text.contains("***"), "the policy is applied: {}", out.text);
         assert!(!out.text.contains(&token[..20]), "no secret in the preview: {}", out.text);
         s.remove().ok();
+    }
+
+    #[test]
+    fn search_is_case_insensitive_beyond_ascii() {
+        let t = unique();
+        let (id, _) = tagged(false, &format!("{t}-Équipe"));
+        let page =
+            list_sessions(&ListOptions { q: Some(format!("{t}-équipe")), ..Default::default() })
+                .unwrap();
+        assert!(page.items.iter().any(|s| s.id == id), "Unicode case must match");
+        Session::open(&id).ok().map(|s| s.remove().ok());
     }
 
     #[test]

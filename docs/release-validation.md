@@ -50,11 +50,15 @@ replace installing and exercising the published artifact on real targets.
 
 `scripts/upgrade-compat.sh` uses this tree's binary, creates a fixture store with
 the released v0.5.2 binary (plaintext, encrypted, chapters/bookmarks, a
-redaction target, an interrupted session), then re-runs every capability
-against that store with the new binary. It fails if read-only operations
-rewrite a session's files, if the encryption key or permissions stop
-working, or if any operation regresses. It runs in CI on Linux; record
-its output in the release notes.
+redaction target, an interrupted session), then re-runs the supported
+read and export operations against that store with the new binary:
+doctor, list, inspect, fast playback, cast/Markdown/JSON/web rendering,
+redact followed by a clean inspection, encrypted-session export, and
+recovery of the interrupted session (which must report a change), then
+validate. It fails if read-only operations rewrite a session's files
+(byte-for-byte, on the plaintext fixture), if the encryption key or
+permissions stop working, or if any operation regresses. It runs in CI on
+Linux; record its output in the release notes.
 
 ```sh
 cargo build                          # the script does not build the tree
@@ -80,10 +84,13 @@ Stopping the processes is not enough on its own: the new build leaves its
 v0.5.2 writer treats an existing lock file as held unless it is older
 than 300 seconds - otherwise it waits 10 seconds and fails. So either wait
 for the marker to age out, or, with every screendoc process stopped,
-delete the leftover markers before starting the older version:
+delete the leftover markers before starting the older version. Confirm the
+effective store first (`${SCREENDOC_DATA_ROOT:-$HOME/.screendoc}`) and
+clean that one:
 
 ```sh
-find ~/.screendoc/sessions -name .session.lock -delete
+STORE="${SCREENDOC_DATA_ROOT:-$HOME/.screendoc}"
+find "$STORE/sessions" -name .session.lock -delete
 ```
 
 The markers are lock state only; deleting them loses no session data.

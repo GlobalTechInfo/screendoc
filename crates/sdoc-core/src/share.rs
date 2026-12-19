@@ -217,14 +217,17 @@ pub fn prepare_share(id: &str, out_dir: &Path, rules: &[CompiledRule]) -> Result
     })
 }
 
-/// Tighten a freshly created directory to the current user only where the
-/// platform's default is not already owner-only (Windows inherits the
-/// parent's DACL; Unix got 0700 at creation).
+/// Tighten a freshly created directory to the current user only: 0700 on
+/// Unix (the umask may be permissive), an owner-only ACL on Windows (it
+/// would otherwise inherit the parent's DACL).
 fn restrict_private(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
     #[cfg(not(unix))]
     sdoc_winacl::restrict(dir, true)?;
-    #[cfg(unix)]
-    let _ = dir;
     Ok(())
 }
 

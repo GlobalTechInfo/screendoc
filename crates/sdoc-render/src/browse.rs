@@ -149,11 +149,24 @@ async fn detail_handler(Path(id): Path<String>) -> Response {
             // before they reach the wire: the browser must never serve
             // raw recorded text in a preview.
             let rules = secret_rules();
-            d.commands_preview =
-                d.commands_preview.iter().map(|c| mask_rules(c, &rules).0).collect();
+            // Encrypted content is never copied into a preview (the same
+            // placeholder as search): kept counts, withheld text.
+            let enc = d.summary.encrypted;
+            d.commands_preview = d
+                .commands_preview
+                .iter()
+                .map(|c| {
+                    if enc {
+                        "[encrypted session: open it in the player]".to_string()
+                    } else {
+                        mask_rules(c, &rules).0
+                    }
+                })
+                .collect();
             // Automatic chapter titles embed command text: mask them too.
             for c in &mut d.chapters {
-                c.title = mask_rules(&c.title, &rules).0;
+                c.title =
+                    if enc { "[encrypted]".to_string() } else { mask_rules(&c.title, &rules).0 };
             }
             Json(d).into_response()
         }

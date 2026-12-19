@@ -8,6 +8,8 @@ let page = 1;
 let selected = -1; // index into the current page's rows
 let rows = [];     // current page's summaries
 let detailId = null;
+let listGen = 0;   // a superseded list response must not touch the DOM
+let detailGen = 0; // ...nor a superseded detail response
 
 const state = { q: "", status: "", mode: "", encrypted: "", sort: "newest" };
 
@@ -44,6 +46,7 @@ function stateClass(st) {
 }
 
 async function load() {
+  const gen = ++listGen;
   const p = new URLSearchParams({
     page: String(page), page_size: String(PAGE_SIZE), sort: state.sort,
   });
@@ -54,12 +57,16 @@ async function load() {
   let data;
   try {
     const res = await fetch("/api/sessions?" + p.toString());
+    if (gen !== listGen) return; // a newer request won
     if (!res.ok) { $("count").textContent = "list failed: " + res.status; return; }
     data = await res.json();
   } catch (err) {
-    $("count").textContent = "list failed: " + err;
+    if (gen === listGen) $("count").textContent = "list failed: " + err;
     return;
   }
+  if (gen !== listGen) return;
+  // The server clamps the page: follow it so paging cannot drift.
+  page = data.page;
   rows = data.items;
   selected = -1;
   renderRows();
@@ -136,6 +143,7 @@ function selectAndOpen(i) {
 
 async function openDetail(id) {
   detailId = id;
+  const gen = ++detailGen;
   const d = $("detail");
   const clearDetail = () => {
     for (const el of ["d-meta", "d-chapters", "d-commands", "d-actions"]) $(el).innerHTML = "";
@@ -143,15 +151,18 @@ async function openDetail(id) {
   let data;
   try {
     const res = await fetch("/api/sessions/" + encodeURIComponent(id));
+    if (gen !== detailGen) return;
     if (!res.ok) throw new Error("HTTP " + res.status);
     data = await res.json();
   } catch (err) {
+    if (gen !== detailGen) return;
     // Never leave the previous session's content under a failure heading.
     clearDetail();
     $("d-title").textContent = "detail failed: " + err.message;
     d.hidden = false;
     return;
   }
+  if (gen !== detailGen) return;
   const s = data.summary;
   $("d-title").textContent = s.title || s.id;
   const meta = $("d-meta");
@@ -270,6 +281,7 @@ $("prev").addEventListener("click", () => { if (page > 1) { page--; load(); } })
 $("next").addEventListener("click", () => { page++; load(); });
 
 document.addEventListener("keydown", (e) => {
+  if (e.defaultPrevented) return; // a row or the timeline already handled it
   const typing = /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
   if (e.key === "/" && !typing) {
     e.preventDefault();
@@ -285,12 +297,15 @@ document.addEventListener("keydown", (e) => {
     if (n >= rows.length) n = 0;
     if (n >= 0) selectAndOpen(n);
   } else if (e.key === "Enter" && selected >= 0) {
+    // A focused button or link owns Enter (its own action must win).
+    if (e.target.closest && e.target.closest("button, a")) return;
     openDetail(rows[selected].id);
   } else if (e.key === "p" && detailId) {
     window.open("/player/" + encodeURIComponent(detailId), "_self");
   } else if (e.key === "Escape") {
     $("detail").hidden = true;
     detailId = null;
+    detailGen++; // an in-flight detail response is now stale
   }
 });
 

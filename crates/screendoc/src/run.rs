@@ -678,6 +678,9 @@ fn goal_plan(goal: &str) -> Option<GoalPlan> {
         "chapters" => Some(GoalPlan {
             mp4: true,
             chapters: true,
+            // The codec is for the chapter videos: no extra full-session
+            // render (an explicit --mp4 without --chapters still exports one).
+            no_full: true,
             needs_ffmpeg: true,
             blurb: "one short video per chapter",
             ..p
@@ -894,6 +897,22 @@ fn insights_inner(
         }
     };
 
+    // Under `warn` nothing is masked: report the counts (the JSON form
+    // already carries `detections`) instead of silently leaving text in.
+    let warn = (policy == SecretPolicy::Warn).then(|| {
+        let det = match (&single, &cmp) {
+            (Some(s), _) => &s.detections,
+            (_, Some(c)) => &c.detections,
+            _ => &serde_json::Value::Null,
+        };
+        let n: u64 =
+            det.as_object().map(|o| o.values().filter_map(|v| v.as_u64()).sum()).unwrap_or(0);
+        (n > 0).then(|| {
+            format!("warning: {n} secret-looking string(s) were left unmasked (--secrets warn)")
+        })
+    });
+    let warn = warn.flatten();
+
     // The machine-readable output.
     if json {
         let v = match (&cmp, &single) {
@@ -906,11 +925,14 @@ fn insights_inner(
     }
     // The issue-report Markdown document.
     if let Some(file) = markdown {
-        let md = match (&cmp, &single) {
+        let mut md = match (&cmp, &single) {
             (Some(c), _) => insights_markdown_compare(c),
             (_, Some(s)) => insights_markdown_single(s),
             _ => unreachable!(),
         } + "\n";
+        if let Some(w) = &warn {
+            md.push_str(&format!("\n> {w}\n"));
+        }
         if file == Path::new("-") {
             print!("{md}");
         } else {
@@ -940,6 +962,9 @@ fn insights_inner(
             }
         }
         _ => unreachable!(),
+    }
+    if let Some(w) = &warn {
+        eprintln!("{}", w.yellow());
     }
     Ok(0)
 }
@@ -2650,8 +2675,9 @@ fn doctor(json: bool) -> Result<i32> {
                 );
             } else {
                 println!(
-                    "  {}: a lock file from an older screendoc was left by a crash; it is \
-                     reclaimed on the next operation",
+                    "  {}: an older screendoc's lock file is over five minutes old: it is \
+                     either a crash leftover or an idle writer, and the next operation \
+                     reclaims it; stop older screendoc processes before switching versions",
                     f.session_id
                 );
             }

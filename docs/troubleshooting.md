@@ -94,7 +94,10 @@ wait is bounded (10 s) and the error says how long it waited.
 the lock file carries a generation marker; a fresh file without this
 build's marker may belong to a live v0.5.2-or-older process, and this
 build refuses to take its lock rather than risk interleaving. Stop the
-older process (or wait for it to finish) and retry. This detection is best
+older process (or wait for it to finish) and retry. The OS lock is
+released when a holder crashes, but the file content is not: a crashed
+v0.5.2 writer can leave a fresh token that blocks retries for up to five
+minutes - the retry then succeeds once the file ages past that bound. This detection is best
 effort: v0.5.2 creates its lock file before writing the holder token, and
 a lock file older than five minutes is treated as stale, so do not rely on
 it to find every older process. Do not run two screendoc versions against
@@ -109,8 +112,10 @@ probes locking with a self-test and reports the same failure up front.
 
 **`screendoc doctor` reports `session locks`** - one or more session lock
 files carry an older generation's content. A fresh one means an older
-screendoc may be writing that session right now; an aged one (crash
-leftover) is reclaimed automatically on the next operation.
+screendoc may be writing that session right now; an aged one (over five
+minutes) is reclaimed automatically on the next operation - but age is
+not liveness, so an idle older writer can still be alive: stop older
+screendoc processes before switching versions.
 
 ## FAQ
 

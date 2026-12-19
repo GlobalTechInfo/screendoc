@@ -142,8 +142,10 @@ recorded size.
 navigable list of every session (search, status/mode/encryption filters, a
 detail panel with chapters and masked command previews, and a per-session
 player). It binds to **loopback by default**; `--lan` is an explicit opt-in
-to bind every interface, so only enable it on a network you trust. The
-player's `?t=<seconds>` links are shareable without leaking session data.
+to bind every interface, so only enable it on a network you trust. The player's
+`?t=<seconds>` links carry the session id and the playback time - never
+terminal output - and only resolve against the running server: keep
+sensitive text out of session ids before publishing a link.
 
 `screendoc list` shows session titles, which can contain text from recorded
 commands: treat its output as potentially sensitive too.

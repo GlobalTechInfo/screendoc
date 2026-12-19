@@ -199,7 +199,7 @@
     </select>
     <a id="dl" href="/cast" download style="color:#8b949e;text-decoration:none">⬇ .cast</a>
     <button id="share-link" type="button" aria-label="Copy a shareable link to the current time"
-            title="Copy a link to this moment (?t=seconds; no session data in the URL)">⧉</button>
+            title="Copy a link to this moment (?t=seconds; the URL contains the session id and time, never terminal output)">⧉</button>
     <button id="help" type="button" aria-haspopup="dialog"
             title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
     <button id="a11y" type="button" aria-pressed="false"
@@ -949,7 +949,9 @@
   }
 
   // --- shareable time links (?t=seconds) and keyboard help ---------------
-  // Only numbers ever reach the URL: no session data, no secrets.
+  // The link is this page's own URL plus a numeric time: it carries the
+  // session id (a path component) and the playback time, but never terminal
+  // output or secrets, and it only resolves against the running server.
   const qT = new URLSearchParams(location.search).get("t");
   let pendingSeekMs = 0;
   let pendingSeek = false;
@@ -1049,10 +1051,14 @@
     }
     if (!helpDialog.hidden) {
       // The modal owns the keyboard: keep focus on its close button, and
-      // never fall through to the player shortcuts behind it.
+      // never fall through to the player shortcuts behind it. `?` (the
+      // advertised toggle) and Escape both close it.
       if (e.key === "Tab") {
         e.preventDefault();
         helpClose.focus();
+      } else if (e.key === "?") {
+        e.preventDefault();
+        toggleHelp(false);
       }
       return;
     }

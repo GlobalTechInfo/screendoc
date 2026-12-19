@@ -1674,10 +1674,9 @@ pub(crate) fn with_session_lock_timeout<T>(
     })();
     if let Err(e) = written {
         let _ = lock.file().set_len(0);
-        return Err(CoreError::Other(format!(
-            "session {}: failed to write the lock marker: {e}",
-            dir.display()
-        )));
+        // The original I/O error is preserved: callers detect "storage
+        // full" (and the recorder's shutdown) from its kind.
+        return Err(CoreError::Io(e));
     }
     f()
 }
@@ -1801,8 +1800,9 @@ pub struct ForeignLockHolder {
     /// The session id.
     pub session_id: String,
     /// Whether the file is inside the stale window: an older process
-    /// may still be writing (`true`), or it is reclaimable on the next
-    /// lock acquisition (`false`).
+    /// may still be writing (`true`), or it is old enough to be reclaimed
+    /// on the next lock acquisition (`false`) - which does not prove the
+    /// older process is gone, only that its token has aged out.
     pub may_be_active: bool,
 }
 
@@ -1810,7 +1810,9 @@ pub struct ForeignLockHolder {
 ///
 /// Pure observation: it takes no lock and changes nothing. A fresh
 /// foreign file may belong to a live older screendoc process; a stale
-/// one was left by a crash and the next lock acquisition reclaims it.
+/// one is reclaimed by the next lock acquisition, whether its writer
+/// crashed or is merely idle (age is not liveness: stop older processes
+/// before switching versions).
 pub fn foreign_lock_holders() -> Vec<ForeignLockHolder> {
     let Ok(metas) = Session::list() else {
         return Vec::new();
@@ -1843,8 +1845,12 @@ pub fn foreign_lock_holders() -> Vec<ForeignLockHolder> {
 /// returned when locking itself fails.
 pub fn lock_selftest() -> Result<()> {
     let root = data_root();
-    if fs::symlink_metadata(&root).is_err() {
-        return Ok(());
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {}
+        // No store yet: nothing to lock, trivially fine.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // An inaccessible store is a failure, not a pass.
+        Err(e) => return Err(e.into()),
     }
     let probe = root.join(".lock-selftest");
     let file = open_lock_file(&probe)?;
@@ -2679,7 +2685,10 @@ mod tests {
             })
             .expect("holder lock")
         });
+        let ready = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !held.load(Ordering::SeqCst) {
+            assert!(!holder.is_finished(), "the holder thread exited before taking the lock");
+            assert!(std::time::Instant::now() < ready, "the holder did not take the lock in time");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let start = std::time::Instant::now();

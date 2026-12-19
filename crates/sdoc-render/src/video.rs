@@ -367,10 +367,25 @@ fn non_zero(v: u16, what: &str) -> Result<core::num::NonZeroU16> {
 
 /// Export a copy of the session's cast file into `dest`.
 pub fn export_cast(session: &Session, dest: &Path) -> Result<PathBuf> {
-    let out = dest.join(format!("{}.cast", stem(session.id())));
+    use std::io::Write as _;
+    let stem = stem(session.id());
     let cast_text = session.read_cast_text()?;
-    std::fs::write(&out, cast_text)?;
-    Ok(out)
+    // Never replace an existing cast: an earlier export may be the only
+    // copy of output this session no longer holds. The first unused name
+    // wins instead (a first export keeps its plain `<stem>.cast` name).
+    for n in 0..1000 {
+        let name = if n == 0 { format!("{stem}.cast") } else { format!("{stem}-{n}.cast") };
+        let out = dest.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&out) {
+            Ok(mut f) => {
+                f.write_all(cast_text.as_bytes())?;
+                return Ok(out);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("no unused cast filename left in {}", dest.display())
 }
 
 fn require_ffmpeg() -> Result<()> {
@@ -809,6 +824,38 @@ mod tests {
         assert!(s.read_cast_text().unwrap().contains(fake), "the store copy must be untouched");
         s.remove().ok();
         let _ = std::fs::remove_dir_all(&staged_dir);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn export_cast_never_replaces_an_existing_file() {
+        use sdoc_core::event::{Meta, Mode};
+        let meta = Meta {
+            id: sdoc_core::session::new_session_id(),
+            lifecycle: None,
+            started_unix_ms: 1_700_000_000_000,
+            shell: None,
+            cwd: None,
+            mode: Mode::Wrapper,
+            video: true,
+            pane_target: None,
+            duration_ms: None,
+            title: None,
+            group: None,
+            event_schema: None,
+            git: None,
+        };
+        let s = sdoc_core::Session::create(&meta).unwrap();
+        s.write_cast_text("{\"version\":2,\"width\":40,\"height\":8}\n[0.0, \"o\", \"hi\"]\n")
+            .unwrap();
+        let out = std::env::temp_dir().join(format!("sdoc-cast-noclobber-{}", s.id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let first = export_cast(&s, &out).unwrap();
+        // A second export must not replace the first file.
+        let second = export_cast(&s, &out).unwrap();
+        assert_ne!(first, second, "the second export picks an unused name");
+        assert!(first.exists() && second.exists(), "both exports are kept");
+        s.remove().ok();
         let _ = std::fs::remove_dir_all(&out);
     }
 }

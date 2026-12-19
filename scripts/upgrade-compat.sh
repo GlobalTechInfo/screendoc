@@ -84,14 +84,14 @@ else row "fixture: encrypted session" FAIL "record --encrypt failed"; fi
 "$BASE" record --size 80x24 bash -lc 'sleep 2' >/dev/null 2>&1 &
 RECPID=$!
 sleep 0.7
-"$BASE" chapter "Upgrade Chapter" >/dev/null 2>&1
-"$BASE" bookmark "Upgrade bookmark" >/dev/null 2>&1
+"$BASE" chapter "Upgrade Chapter" >/dev/null 2>&1; CH_RC=$?
+"$BASE" bookmark "Upgrade bookmark" >/dev/null 2>&1; BM_RC=$?
 wait "$RECPID"; REC_RC=$?
 CHAP="$(newest)"
-if [ "$REC_RC" -eq 0 ]; then
+if [ "$REC_RC" -eq 0 ] && [ "$CH_RC" -eq 0 ] && [ "$BM_RC" -eq 0 ]; then
   row "fixture: chapters + bookmark" PASS "$CHAP"
 else
-  row "fixture: chapters + bookmark" FAIL "record exited $REC_RC"
+  row "fixture: chapters + bookmark" FAIL "record=$REC_RC chapter=$CH_RC bookmark=$BM_RC"
 fi
 
 # A fake GitHub PAT that the built-in secret rules must find and redact
@@ -190,7 +190,13 @@ fi
 run "current: redact (v0.5.2 session)" "$CUR" redact "$RED" --secret --yes
 run "current: inspect after redact" "$CUR" inspect "$RED"
 run "current: render encrypted (key usable)" "$CUR" render "$ENC" --cast --out "$OUT"
-run "current: recover (interrupted)" "$CUR" recover "$INT"
+# The killed recorder is provably dead: --force lets recover finalize it,
+# and the report must show that it actually changed the session.
+REC_JSON="$("$CUR" recover "$INT" --force --json 2>/dev/null || true)"
+case "$REC_JSON" in
+  *'"changed":true'*) row "current: recover (interrupted)" PASS "" ;;
+  *) row "current: recover (interrupted)" FAIL "recovery changed nothing: ${REC_JSON:-no output}" ;;
+esac
 run "current: validate recovered" "$CUR" validate "$INT"
 
 # Existing permissions must survive the upgrade.

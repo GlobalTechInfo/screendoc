@@ -94,6 +94,8 @@ pub struct SessionInsights {
     pub longest: Vec<LongCommand>,
     /// Every command outcome, in sequence order.
     pub outcomes: Vec<CommandOutcome>,
+    /// Per-rule secret detections (names and counts only, never values).
+    pub detections: serde_json::Value,
 }
 
 impl SessionInsights {
@@ -111,6 +113,7 @@ impl SessionInsights {
             "repeated_failures": self.repeated_failures,
             "longest": self.longest,
             "outcomes": self.outcomes,
+            "detections": self.detections,
         })
     }
 }
@@ -126,6 +129,8 @@ pub struct CompareInsights {
     pub newly_failed: Vec<String>,
     /// Masked command texts that failed in `a` but succeeded in `b`.
     pub now_passing: Vec<String>,
+    /// Per-rule secret detections across both sessions and the lists.
+    pub detections: serde_json::Value,
 }
 
 impl CompareInsights {
@@ -137,6 +142,7 @@ impl CompareInsights {
             "b": self.b.to_json(),
             "newly_failed": self.newly_failed,
             "now_passing": self.now_passing,
+            "detections": self.detections,
         })
     }
 }
@@ -147,6 +153,14 @@ impl CompareInsights {
 /// order; estimates (command runtimes) are clearly labeled. A session
 /// with no command events is a valid, empty result, not an error.
 pub fn session_insights(session: &Session, opts: &InsightsOptions) -> Result<SessionInsights> {
+    Ok(compute_insights(session, opts)?.0)
+}
+
+/// One read of a session, shared by its summary and its raw outcome keys.
+fn compute_insights(
+    session: &Session,
+    opts: &InsightsOptions,
+) -> Result<(SessionInsights, BTreeMap<String, i32>)> {
     let meta = session.read_meta()?;
     let events = session.read_events()?;
     let mut summary = RedactionSummary::new(opts.secrets);
@@ -204,6 +218,9 @@ pub fn session_insights(session: &Session, opts: &InsightsOptions) -> Result<Ses
             })
             .or(last_at.filter(|n| *n > *at_ms));
         let est = match start_hints.get(i).copied().flatten() {
+            // An unfinished record (unknown status, no completion after the
+            // start) must not look like a completed runtime.
+            Some(start) if start == *at_ms && *exit_code == -1 => None,
             Some(start) if start <= *at_ms => Some(*at_ms - start),
             _ => next_at.filter(|n| *n >= *at_ms).map(|n| n - *at_ms),
         };
@@ -258,18 +275,42 @@ pub fn session_insights(session: &Session, opts: &InsightsOptions) -> Result<Ses
     longest.sort_by(|x, y| y.estimated_ms.cmp(&x.estimated_ms).then(x.seq.cmp(&y.seq)));
     longest.truncate(opts.top);
 
-    Ok(SessionInsights {
-        session: session.id().to_string(),
-        total_commands: commands.len(),
-        succeeded,
-        failed,
-        unknown,
-        success_rate,
-        duration_ms: meta.duration_ms,
-        repeated_failures: repeated,
-        longest,
-        outcomes,
-    })
+    // The comparison's raw keys come from the same event snapshot.
+    let mut raw: BTreeMap<String, i32> = BTreeMap::new();
+    for e in &events {
+        if let Event::Command { command, exit_code, .. } = e {
+            raw.entry(command.trim().to_string()).or_insert_with(|| *exit_code);
+        }
+    }
+
+    Ok((
+        SessionInsights {
+            session: session.id().to_string(),
+            total_commands: commands.len(),
+            succeeded,
+            failed,
+            unknown,
+            success_rate,
+            duration_ms: meta.duration_ms,
+            repeated_failures: repeated,
+            longest,
+            outcomes,
+            detections: summary.by_rule_json(),
+        },
+        raw,
+    ))
+}
+
+/// Sum two per-rule detection objects.
+fn merge_detections(a: &serde_json::Value, b: &serde_json::Value) -> serde_json::Value {
+    let mut map = a.as_object().cloned().unwrap_or_default();
+    if let Some(ob) = b.as_object() {
+        for (k, v) in ob {
+            let n = map.get(k).and_then(|x| x.as_u64()).unwrap_or(0) + v.as_u64().unwrap_or(0);
+            map.insert(k.clone(), serde_json::json!(n));
+        }
+    }
+    serde_json::Value::Object(map)
 }
 
 /// Compute the insights for two sessions plus the outcome changes between
@@ -280,23 +321,8 @@ pub fn compare_insights(
     b: &Session,
     opts: &InsightsOptions,
 ) -> Result<CompareInsights> {
-    let ai = session_insights(a, opts)?;
-    let bi = session_insights(b, opts)?;
-    // Outcome changes are keyed by trimmed command text; masking is
-    // applied on the way out, so key on the untrimmed raw text here.
-    let raw = |s: &Session| -> Result<BTreeMap<String, i32>> {
-        let evs = s.read_events()?;
-        let mut m = BTreeMap::new();
-        for e in &evs {
-            if let Event::Command { command, exit_code, .. } = e {
-                // Keep the first observed exit code per trimmed text.
-                m.entry(command.trim().to_string()).or_insert_with(|| *exit_code);
-            }
-        }
-        Ok(m)
-    };
-    let ra = raw(a)?;
-    let rb = raw(b)?;
+    let (ai, ra) = compute_insights(a, opts)?;
+    let (bi, rb) = compute_insights(b, opts)?;
     let mut newly_failed = Vec::new();
     let mut now_passing = Vec::new();
     for (text, code_b) in &rb {
@@ -325,7 +351,11 @@ pub fn compare_insights(
     };
     mask(&mut newly_failed);
     mask(&mut now_passing);
-    Ok(CompareInsights { a: ai, b: bi, newly_failed, now_passing })
+    let detections = merge_detections(
+        &merge_detections(&ai.detections, &bi.detections),
+        &summary.by_rule_json(),
+    );
+    Ok(CompareInsights { a: ai, b: bi, newly_failed, now_passing, detections })
 }
 
 #[cfg(test)]

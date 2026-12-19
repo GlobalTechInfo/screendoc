@@ -38,7 +38,7 @@ COMMIT="$(git rev-parse HEAD)"
 # The tag must pin a commit whose CI on main succeeded (the release
 # workflow re-checks this; failing here avoids a useless tag).
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-  SLUG="$(git remote get-url origin | sed -E 's#(git@|https://)github.com[:/]##; s#\.git$##')"
+  SLUG="$(git remote get-url origin | sed -E 's#(git@|ssh://git@|https://)github.com[:/]##; s#\.git$##')"
   CONCLUSIONS="$(gh api "repos/$SLUG/actions/workflows/ci.yml/runs?head_sha=$COMMIT&per_page=100" \
     --jq '[.workflow_runs[] | select(.event=="push") | .conclusion // "pending"] | unique | join(",")' 2>/dev/null || echo "")"
   case ",$CONCLUSIONS," in
