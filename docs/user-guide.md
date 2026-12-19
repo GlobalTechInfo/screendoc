@@ -75,14 +75,34 @@ documentation guide with the session summary, one section per
 chapter/command (command line, exit code, captured output in fenced
 blocks) and links to any companion artifacts already in the output
 directory. Terminal text is escaped, never treated as Markdown or HTML.
-`--md-sections summary,commands,output,links,stills` selects sections;
-`--md-secrets mask|warn|allow` (default `mask`) applies the built-in secret
-detectors to the exported text, and the manifest records the policy and
-per-rule counts (never the matched values).
+ `--md-sections summary,commands,output,links,stills` selects sections;
+ `--md-secrets mask|warn|allow` (default `mask`) applies the built-in secret
+ detectors to the exported text, and the manifest records the policy and
+ per-rule counts (never the matched values).
 
-Options: `--fps` / `--gif-fps`, `--speed`, `--idle-limit` (idle gaps
-longer than this collapse), `--theme` (color scheme), `--no-full` (skip the
-full-video render when producing chapters).
+### Pick a goal instead of formats
+
+When you don't know which flags fit, name the job and let `--goal` choose:
+
+```sh
+screendoc render <id> --suggest        # what goal fits this session, and why
+screendoc render <id> --goal gif      # short visual demo (needs ffmpeg)
+screendoc render <id> --goal video    # MP4 sharing (needs ffmpeg)
+screendoc render <id> --goal cast     # terminal replay, no ffmpeg
+screendoc render <id> --goal web      # portable .html player, no ffmpeg
+screendoc render <id> --goal docs     # Markdown + JSON, no ffmpeg
+screendoc render <id> --goal chapters # one short video per chapter
+screendoc render <id> --goal all      # everything
+```
+
+`--suggest` reads the session's own facts (duration, chapters, whether a
+video was captured) and recommends a goal, naming the install command if a
+required dependency (ffmpeg) is missing. Explicit format flags always add
+on top of a goal, so `--goal web --gif` is legal. The goals never change
+what a session recorded; they only choose the derived artifacts.
+
+Options: `--fps` / `--gif-fps` (frame rates), `--speed` (playback
+multiplier), `--idle-limit` (idle gaps longer than this collapse).
 
 If a session captured no terminal output (e.g. a command that exited
 immediately), the renderer prints a warning: the video will show a blank
@@ -110,12 +130,22 @@ exporter with its capabilities.
 ```sh
 screendoc play <id>        # replay in your terminal (no ffmpeg needed)
 screendoc serve <id>       # live web player on :4999 (Ctrl-C to stop)
+screendoc browse           # browse every session in a local web UI
 screendoc import <file>    # import a stock asciinema cast as a session
 ```
 
 The `--web` export and `serve` both use an embedded xterm.js player that
 reads the cast dimensions from the file header, so they are correct for any
 recorded size.
+
+`browse` is the discovery half of the workflow: a paginated, keyboard-
+navigable list of every session (search, status/mode/encryption filters, a
+detail panel with chapters and masked command previews, and a per-session
+player). It binds to **loopback by default**; `--lan` is an explicit opt-in
+to bind every interface, so only enable it on a network you trust. The player's
+`?t=<seconds>` links carry the session id and the playback time - never
+terminal output - and only resolve against the running server: keep
+sensitive text out of session ids before publishing a link.
 
 `screendoc list` shows session titles, which can contain text from recorded
 commands: treat its output as potentially sensitive too.
@@ -200,11 +230,42 @@ backups, scratch files and `frames/`. `--json` emits:
 }
 ```
 
+## Safe Share (one-command workflow)
+
+`share` is the guided path from a recording to a verified safe copy:
+
+```sh
+screendoc share <id> --secret              # 1. inspect + show findings
+screendoc share <id> --secret --yes       # 2. stage, redact the copy, verify, export
+screendoc share <id> --rules my.rules --yes
+screendoc share <id> --secret --yes --json # machine-readable
+```
+
+It works in eight steps: a complete fail-closed inspection of the source;
+the findings shown with file/field/line context and masked previews; your
+chosen redaction policy (built-in secret detectors or a rules file); a
+separate staging copy under `--out` (owner-only, never the original);
+redaction applied to that copy only; a re-inspection of the staged bytes;
+exports (cast, Markdown, JSON, self-contained web player) written **only if
+the staged copy is clean**; and a `share-manifest.json` describing what was
+included, which checks ran, and the source digests that prove the original
+was untouched.
+
+Security properties: an unreadable or uninspectable artifact blocks the
+share (it is never treated as clean); local context (cwd, shell, title, Git
+details) is stripped from the shared metadata; the encryption key is never
+included; symlinked artifacts are refused; and the bundle is a plain
+directory with restrictive permissions - no archive to unzip. Terminal
+output may still contain secrets no rule detects; the manifest says so and
+the review step is yours.
+
+The manual equivalent is `inspect` → `redact` (a copy) → re-`inspect` →
+export. `share` automates that loop with the staging area and the manifest.
+
 ## Redaction
 
 `redact` is **in-place and irreversible**: it rewrites the session's stored
 files so the pattern never appears on disk again.
-
 ```sh
 screendoc redact <id> 'sk-[A-Za-z0-9]{20,}'   # one pattern
 screendoc redact <id> --secret                 # built-in secret detector
@@ -260,8 +321,27 @@ screendoc diff <a> <b> --json
 Exit codes: `0` identical, `1` differences, `2` error. Normalization is
 documented in the output notes: ANSI escapes are stripped, carriage
 returns resolved, whitespace collapsed; timestamps are never compared.
-Every printed line passes the secret-masking policy (default `mask`), so
-the output is safe to share.
+ Every printed line passes the secret-masking policy (default `mask`):
+ masking is best effort (it cannot detect every secret), `warn` only
+ reports, `allow` leaves the text unmasked - review before publishing.
+
+## Insights
+
+```sh
+screendoc insights <id>                    # success rates, repeated + long commands
+screendoc insights <a> --b <b>             # same, plus outcome changes A→B
+screendoc insights <id> --json             # machine-readable (stable schema)
+screendoc insights <a> --b <b> --markdown issue.md   # an issue-report doc
+```
+
+Insights are derived only from the recorded event log (no telemetry, no
+inference beyond it). Command runtimes are **estimates** (the gap to the
+next event, idle time included) and are labeled as such; a `-1` exit code
+is counted as "unknown", not a failure. `--top N` and `--min-repeats N`
+shape the reports. Command text passes the secret-masking policy
+(`--secrets mask|warn|allow`, default `mask`) before it is emitted:
+masking is best effort, `warn` and `allow` keep the original text - read
+the report before attaching it to an issue.
 
 ## Git context
 

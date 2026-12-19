@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src data:; connect-src 'self'">
+<title>ScreenDoc sessions</title>
+<link rel="stylesheet" href="/browse.css">
+</head>
+<body>
+<header class="top">
+  <h1>ScreenDoc <span class="dim">sessions</span></h1>
+  <div class="controls" role="search">
+    <input id="q" type="search" placeholder="Search title, group, shell, repo… ( / )"
+           aria-label="Search sessions" autocomplete="off">
+    <label class="lbl">Status
+      <select id="status" aria-label="Filter by status">
+        <option value="">any</option>
+        <option>recording</option><option>finalizing</option>
+        <option>finalized</option><option>interrupted</option>
+        <option>corrupt</option><option>recovery_required</option>
+      </select>
+    </label>
+    <label class="lbl">Mode
+      <select id="mode" aria-label="Filter by recording mode">
+        <option value="">any</option>
+        <option>wrapper</option><option>tmux</option><option>journal</option>
+      </select>
+    </label>
+    <label class="lbl">Content
+      <select id="encrypted" aria-label="Filter by encryption">
+        <option value="">any</option>
+        <option value="true">encrypted</option>
+        <option value="false">plaintext</option>
+      </select>
+    </label>
+    <label class="lbl">Sort
+      <select id="sort" aria-label="Sort order">
+        <option value="newest">newest</option>
+        <option value="oldest">oldest</option>
+      </select>
+    </label>
+  </div>
+</header>
+
+<main class="cols">
+  <section class="listcol" aria-label="Session list">
+    <table id="tbl" aria-describedby="count">
+      <thead>
+        <tr>
+          <th scope="col">Session</th>
+          <th scope="col">Started</th>
+          <th scope="col">Duration</th>
+          <th scope="col">Mode</th>
+          <th scope="col">Status</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <p id="count" class="dim" role="status" aria-live="polite">Loading…</p>
+    <nav class="pager" aria-label="Pagination">
+      <button id="prev" type="button">← Newer</button>
+      <span id="pageinfo" class="dim">–</span>
+      <button id="next" type="button">Older →</button>
+    </nav>
+  </section>
+
+  <aside class="detail" id="detail" aria-label="Session details" tabindex="-1" hidden>
+    <h2 id="d-title">Session</h2>
+    <dl id="d-meta"></dl>
+    <h3>Chapters</h3>
+    <ol id="d-chapters"></ol>
+    <h3>Recent commands</h3>
+    <ul id="d-commands" class="mono"></ul>
+    <h3>Actions</h3>
+    <ul class="actions" id="d-actions"></ul>
+    <p class="hint">Previews are masked with the built-in secret policy;
+    terminal output may still contain secrets no rule detects.</p>
+  </aside>
+</main>
+
+<script src="/browse.js"></script>
+</body>
+</html>

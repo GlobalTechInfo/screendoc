@@ -33,17 +33,67 @@ ffmpeg is absent). Required checks are never skipped.
 
 | target | how | validated on |
 |---|---|---|
-| Debian/Ubuntu x86_64 (glibc) | release tarball / `.deb` | every release (smoke report recorded) |
+| Debian/Ubuntu x86_64 (glibc) | release tarball / `.deb` | every release (smoke report + `upgrade-compat` output recorded) |
 | Linux aarch64 | release tarball / `.deb` | real hardware or a documented emulated target; otherwise an exception |
 | Linux musl static | `scripts/build-static.sh` output | a compatible musl environment; otherwise an exception |
-| macOS arm64 / x86_64 | release tarball | a real Mac (manual); otherwise an exception |
-| Windows MSVC | the `.zip`, PowerShell installer | a real Windows machine (manual: doctor, recording, ACL tests run in CI); otherwise an exception |
+| macOS arm64 / x86_64 | release tarball | a real Mac (manual: doctor, recording, render, lock contention); otherwise an exception |
+| Windows x86_64 | the `.zip`, PowerShell installer | a real Windows machine (manual: doctor, recording, ACL + lock contention checks); otherwise an exception |
 | Termux Android aarch64 | the one-line installer | a real Termux device (manual); Termux support is only claimed for a release once recorded |
+| Homebrew | `brew install screendoc` | a supported Homebrew host: install, `--version`, `brew test` (the formula's live URL/checksums are verified in CI every push) |
 | tmux workflow | any host with tmux | automated in the smoke script |
 | no-ffmpeg host | any host without ffmpeg | non-video exports pass, video fails clearly |
 
 CI runners (Linux/macOS/Windows) run the full test suites; they do not
 replace installing and exercising the published artifact on real targets.
+
+## Upgrade compatibility (v0.5.2 -> this release)
+
+`scripts/upgrade-compat.sh` uses this tree's binary, creates a fixture store with
+the released v0.5.2 binary (plaintext, encrypted, chapters/bookmarks, a
+redaction target, an interrupted session), then re-runs the supported
+read and export operations against that store with the new binary:
+doctor, list, inspect, fast playback, cast/Markdown/JSON/web rendering,
+redact followed by a clean inspection, encrypted-session export, and
+recovery of the interrupted session (which must report a change), then
+validate. It fails if read-only operations rewrite a session's files
+(byte-for-byte, on the plaintext fixture), if the encryption key or
+permissions stop working, or if any operation regresses. It runs in CI on
+Linux; record its output in the release notes.
+
+```sh
+cargo build                          # the script does not build the tree
+scripts/upgrade-compat.sh --current ./target/debug/screendoc
+```
+
+## Downgrade behavior
+
+The on-disk store layout did not change in this release; a v0.5.3 store is
+readable by v0.5.2 (sessions, keys, encryption and recovery all remain
+compatible). The only new persistent artifact is the lock-file marker,
+which is lock state, not session data.
+
+Downgrading is therefore data-safe, **but running an older and a newer
+screendoc concurrently against one store is not safe in either
+direction**: the two lock generations do not mutually exclude each other
+(the new build refuses a live older lock file; an older build does not
+know about the marker). Stop every screendoc process (recordings, hooks,
+automation) before switching the installed version, then start it again.
+
+Stopping the processes is not enough on its own: the new build leaves its
+`.session.lock` marker file behind (release does not delete it), and a
+v0.5.2 writer treats an existing lock file as held unless it is older
+than 300 seconds - otherwise it waits 10 seconds and fails. So either wait
+for the marker to age out, or, with every screendoc process stopped,
+delete the leftover markers before starting the older version. Confirm the
+effective store first (`${SCREENDOC_DATA_ROOT:-$HOME/.screendoc}`) and
+clean that one:
+
+```sh
+STORE="${SCREENDOC_DATA_ROOT:-$HOME/.screendoc}"
+find "$STORE/sessions" -name .session.lock -delete
+```
+
+The markers are lock state only; deleting them loses no session data.
 
 ## Manual checks per release
 

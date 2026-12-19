@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "screendoc"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "sdoc-core"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "criterion",
@@ -2185,6 +2185,7 @@ dependencies = [
  "flate2",
  "generic-array",
  "getrandom 0.3.3",
+ "libc",
  "proptest",
  "regex",
  "sdoc-winacl",
@@ -2199,7 +2200,7 @@ dependencies = [
 
 [[package]]
 name = "sdoc-record"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "portable-pty",
@@ -2209,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "sdoc-render"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2217,6 +2218,7 @@ dependencies = [
  "criterion",
  "image",
  "sdoc-core",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2225,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "sdoc-winacl"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",

@@ -78,6 +78,45 @@ native shell is used instead).
 - `screendoc validate <id>` shows format issues line by line.
 - Disk full while recording: free space, then `screendoc recover <id>`.
 
+## Session locks
+
+Writers to one session are serialized by an advisory OS lock on
+`.session.lock` in the session directory. It excludes other screendoc
+processes (not arbitrary programs); a crashed holder releases it
+automatically, so a crash never leaves a stale lock.
+
+**`session … is locked by another screendoc process; waited …`** - a live
+process is writing that session (a recording still running, a hook, or an
+older screendoc on the same store). Wait for it to finish and retry. The
+wait is bounded (10 s) and the error says how long it waited.
+
+**`an older screendoc may still be writing to it (mixed-version lock)`** -
+the lock file carries a generation marker; a fresh file without this
+build's marker may belong to a live v0.5.2-or-older process, and this
+build refuses to take its lock rather than risk interleaving. Stop the
+older process (or wait for it to finish) and retry. The OS lock is
+released when a holder crashes, but the file content is not: a crashed
+v0.5.2 writer can leave a fresh token that blocks retries for up to five
+minutes - the retry then succeeds once the file ages past that bound. This detection is best
+effort: v0.5.2 creates its lock file before writing the holder token, and
+a lock file older than five minutes is treated as stale, so do not rely on
+it to find every older process. Do not run two screendoc versions against
+one store concurrently; upgrade every installed copy, and stop background
+hooks/automation, before switching versions.
+
+**`advisory locking failed … this filesystem may not support it`** - the
+store lives on a filesystem where advisory locks do not work (some
+network/remote shares). Concurrent writers are then *not* serialized;
+move the store to local disk (`SCREENDOC_DATA_ROOT`). `screendoc doctor`
+probes locking with a self-test and reports the same failure up front.
+
+**`screendoc doctor` reports `session locks`** - one or more session lock
+files carry an older generation's content. A fresh one means an older
+screendoc may be writing that session right now; an aged one (over five
+minutes) is reclaimed automatically on the next operation - but age is
+not liveness, so an idle older writer can still be alive: stop older
+screendoc processes before switching versions.
+
 ## FAQ
 
 **Does it record my whole screen?** No: only the recorded terminal's byte
@@ -98,9 +137,17 @@ command's exit code (useful in CI). The recording itself is still saved.
 **Why is my encrypted session unreadable on another machine?** The key is
 per machine home directory; copy `~/.screendoc/key` too.
 
-**How do I share a recording safely?** `screendoc inspect <id>`, then
-redact, then export (Markdown/JSON mask known secrets; the HTML player and
-cast contain the text as recorded). See
+**How do I share a recording safely?** `screendoc share <id> --secret`
+starts the guided loop: it inspects the session and prints the findings
+(masked). If it finds anything, review them, then confirm with
+`screendoc share <id> --secret --yes`: it stages a copy, redacts the copy,
+re-inspects it, and exports only if it is clean - writing a manifest that
+records the source digests so you can verify the original was untouched
+(the manifest is verification input, not proof: compare the digests with
+the original files yourself). Manual route: `screendoc inspect <id>`,
+then redact, then export (Markdown/JSON mask known secrets; the HTML
+player and cast contain the text as recorded). Masking is best effort:
+review the exports before publishing them. See
 [security-and-privacy.md](security-and-privacy.md).
 
 **Can I get a video without ffmpeg?** No - video encoding needs ffmpeg.

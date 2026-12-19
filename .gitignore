@@ -27,3 +27,4 @@ fuzz/Cargo.lock
 dist/screendoc-*
 # Pages staging dir (docs + rustdoc api/), built by .github/workflows/docs.yml
 site/
+ScreenDoc_v0.5.3_and_v0.6.0_Engineering_Roadmap.md

@@ -125,6 +125,28 @@
   @media (prefers-reduced-motion: reduce) {
     * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
   }
+  /* Keyboard-shortcuts help dialog (#help is the toolbar button). */
+  #help-dialog {
+    position: fixed; inset: 0; background: rgba(1, 4, 9, .7);
+    display: flex; align-items: center; justify-content: center; z-index: 50;
+  }
+  #help-dialog[hidden] { display: none; }
+  #help-dialog .card {
+    background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+    padding: 18px 22px; min-width: 300px; max-width: 90vw; max-height: 85vh; overflow: auto;
+  }
+  #help-dialog h2 { font-size: 14px; margin: 0 0 10px; }
+  #help-dialog dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; font-size: 12px; }
+  #help-dialog dt { color: #f0883e; font-family: inherit; }
+  #help-dialog dd { margin: 0; color: #8b949e; }
+  #help-close { margin-top: 14px; background: #21262d; color: #e5e4e1;
+    border: 1px solid #30363d; border-radius: 6px; padding: 6px 14px; cursor: pointer; font: inherit; }
+  /* Clear states in the terminal pane. */
+  #load-error, #empty-note {
+    display: none; padding: 14px; color: #f85149; font-size: 13px;
+  }
+  #empty-note { color: #8b949e; }
+  #load-error.show, #empty-note.show { display: block; }
 </style>
 </head>
 <body>
@@ -148,7 +170,11 @@
   <div id="results" role="list" aria-label="Search results" hidden></div>
 </div>
 <div id="main">
-  <div id="terminal" aria-label="Terminal output"><div class="terminal"></div></div>
+  <div id="terminal" aria-label="Terminal output">
+    <div id="load-error" role="alert"></div>
+    <div id="empty-note"></div>
+    <div class="terminal"></div>
+  </div>
   <div id="timeline" role="slider" tabindex="0" aria-label="Timeline"
        aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="0:00"
        aria-describedby="tl-hint">
@@ -172,10 +198,30 @@
       <option value="8">8×</option>
     </select>
     <a id="dl" href="/cast" download style="color:#8b949e;text-decoration:none">⬇ .cast</a>
+    <button id="share-link" type="button" aria-label="Copy a shareable link to the current time"
+            title="Copy a link to this moment (?t=seconds; the URL contains the session id and time, never terminal output)">⧉</button>
+    <button id="help" type="button" aria-haspopup="dialog"
+            title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
     <button id="a11y" type="button" aria-pressed="false"
             title="Screen-reader mode for the terminal">a11y</button>
     <div id="time">0:00 / 0:00</div>
-    <span class="hint">space ⏯ · ←/→ chapters · / search</span>
+    <span class="hint">space ⏯ · ←/→ chapters · / search · ? help</span>
+  </div>
+</div>
+<div id="help-dialog" role="dialog" aria-modal="true" aria-labelledby="help-title" hidden>
+  <div class="card">
+    <h2 id="help-title">Keyboard shortcuts</h2>
+    <dl>
+      <dt>space</dt><dd>play / pause</dd>
+      <dt>← / →</dt><dd>previous / next chapter or command</dd>
+      <dt>home / end</dt><dd>jump to start / end</dd>
+      <dt>pageup / pagedown</dt><dd>seek −30 s / +30 s</dd>
+      <dt>r</dt><dd>restart</dd>
+      <dt>/</dt><dd>focus the search box</dd>
+      <dt>?</dt><dd>toggle this help</dd>
+      <dt>esc</dt><dd>close help, clear search focus</dd>
+    </dl>
+    <button id="help-close" type="button">close (esc)</button>
   </div>
 </div>
 <script src="/xterm.js"></script>
@@ -875,6 +921,19 @@
     buildList();
     writeUntil(0);
     updateUi(true);
+    applyPendingSeek();
+    // A clear state when the session captured no terminal output at all:
+    // a blank pane would read as "still loading".
+    const hasOutput = cast.some((e) => e[1] === "o");
+    const empty = document.getElementById("empty-note");
+    if (!hasOutput) {
+      empty.textContent = "this recording captured no terminal output" +
+        (durationMs ? "" : " (zero-length session)");
+      empty.classList.add("show");
+      announce("no terminal output was recorded");
+    } else {
+      empty.classList.remove("show");
+    }
     // A query typed while loading now has an index to search.
     if (searchEl.value) doSearch(searchEl.value);
 
@@ -889,6 +948,62 @@
     }
   }
 
+  // --- shareable time links (?t=seconds) and keyboard help ---------------
+  // The link is this page's own URL plus a numeric time: it carries the
+  // session id (a path component) and the playback time, but never terminal
+  // output or secrets, and it only resolves against the running server.
+  const qT = new URLSearchParams(location.search).get("t");
+  let pendingSeekMs = 0;
+  let pendingSeek = false;
+  if (qT !== null) {
+    const secs = parseFloat(qT);
+    if (Number.isFinite(secs) && secs >= 0) {
+      pendingSeekMs = Math.min(secs * 1000, 1e9);
+      pendingSeek = true;
+    }
+  }
+
+  const shareBtn = document.getElementById("share-link");
+  if (window.__SCREENDOC__ || location.protocol === "file:") {
+    // Standalone export: the URL is a file:// path, not something to share.
+    shareBtn.style.display = "none";
+  } else {
+    shareBtn.addEventListener("click", () => {
+      const secs = (curMs / 1000).toFixed(1).replace(/\.0$/, "");
+      const url = location.origin + location.pathname + "?t=" + secs;
+      copyText(url).then((ok) => {
+        if (!ok) {
+          shareBtn.title = "copy failed: " + url;
+          return;
+        }
+        shareBtn.classList.add("copied");
+        setTimeout(() => shareBtn.classList.remove("copied"), 1200);
+      });
+    });
+  }
+
+  const helpDialog = document.getElementById("help-dialog");
+  const helpToggle = document.getElementById("help");
+  const helpClose = document.getElementById("help-close");
+  let helpReturnFocus = null;
+  function toggleHelp(show) {
+    const want = show === undefined ? helpDialog.hidden : show;
+    helpDialog.hidden = !want;
+    helpToggle.setAttribute("aria-expanded", want ? "true" : "false");
+    if (want) {
+      helpReturnFocus = document.activeElement;
+      helpClose.focus();
+    } else if (helpReturnFocus && helpReturnFocus.focus) {
+      helpReturnFocus.focus();
+      helpReturnFocus = null;
+    }
+  }
+  helpToggle.addEventListener("click", () => toggleHelp());
+  helpClose.addEventListener("click", () => toggleHelp(false));
+
+  // Wire the help toggle's ARIA state.
+  helpToggle.setAttribute("aria-expanded", "false");
+
   if (window.__SCREENDOC__) {
     boot(
       window.__SCREENDOC__.castText,
@@ -897,17 +1012,56 @@
       window.__SCREENDOC__.skippedEvents || 0
     );
   } else {
+    const fail = (msg) => {
+      const el = document.getElementById("load-error");
+      el.textContent = msg;
+      el.classList.add("show");
+      document.querySelector("#terminal .terminal").style.display = "none";
+      showMeta(null);
+    };
     let fetchedMeta = null;
-    fetch("/meta").then((r) => r.json()).then((m) => { fetchedMeta = m; showMeta(m); });
+    fetch("/meta")
+      .then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then((m) => { fetchedMeta = m; showMeta(m); })
+      .catch(() => {}); // meta is optional context; the cast below is the data
     Promise.all([
-      fetch("/cast").then((r) => r.text()),
-      fetch("/events").then((r) => r.json()),
-    ]).then(([castText, evs]) => boot(castText, evs, fetchedMeta));
+      fetch("/cast").then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); }),
+      fetch("/events").then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }),
+    ])
+      .then(([castText, evs]) => boot(castText, evs, fetchedMeta))
+      .catch((e) => fail("failed to load session data: " + (e && e.message ? e.message : e)));
+  }
+
+  // The shared-time link (?t=seconds) is applied by boot, once the cast
+  // (and therefore the duration) is loaded: seeking earlier clamps to 0.
+  function applyPendingSeek() {
+    if (!pendingSeek) return;
+    pendingSeek = false;
+    seek(Math.min(pendingSeekMs, durationMs));
+    announce("loaded at " + fmt(curMs));
   }
 
   // Global shortcuts (ignored while a form control has focus, so typing in
   // the speed selector or activating a button keeps its native behavior).
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !helpDialog.hidden) {
+      toggleHelp(false);
+      e.preventDefault();
+      return;
+    }
+    if (!helpDialog.hidden) {
+      // The modal owns the keyboard: keep focus on its close button, and
+      // never fall through to the player shortcuts behind it. `?` (the
+      // advertised toggle) and Escape both close it.
+      if (e.key === "Tab") {
+        e.preventDefault();
+        helpClose.focus();
+      } else if (e.key === "?") {
+        e.preventDefault();
+        toggleHelp(false);
+      }
+      return;
+    }
     if (e.target.closest && e.target.closest("select, input, textarea")) return;
     if (e.target.closest && e.target.closest("button, a") && (e.key === " " || e.key === "Enter")) {
       return;
@@ -917,6 +1071,10 @@
       case " ":
         e.preventDefault();
         playBtn.click();
+        break;
+      case "?":
+        e.preventDefault();
+        toggleHelp();
         break;
       case "ArrowLeft":
         e.preventDefault();

@@ -314,6 +314,12 @@ pub fn export(
                     report.failures.push(ExportFailure { exporter: *e, error: msg.clone() });
                 }
                 if video_encoders.is_empty() {
+                    if opts.video.frames {
+                        // No encoder was involved: the frame pass itself
+                        // failed (e.g. a PNG could not be written), so the
+                        // export failed rather than being skipped.
+                        anyhow::bail!("frame export failed: {msg}");
+                    }
                     report.warnings.push(format!("video options skipped: {msg}"));
                 }
             }

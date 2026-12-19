@@ -36,9 +36,13 @@ pub fn execute(cli: &Cli) -> Result<i32> {
         Command::Stats { id, json, interval, idle_threshold } => {
             stats(id, *json, interval.as_deref(), idle_threshold.as_deref())
         }
-        Command::Render { id, export, list_exporters, out } => {
-            render(id.as_deref(), RenderFlags::from_export(export, *list_exporters), out)
-        }
+        Command::Render { id, export, list_exporters, out, goal, suggest } => render(
+            id.as_deref(),
+            RenderFlags::from_export(export, *list_exporters),
+            out,
+            goal.as_deref(),
+            *suggest,
+        ),
         Command::Diff { a, b, output, ignore_volatile, secrets, json } => {
             diff(a, b, *output, *ignore_volatile, secrets.as_deref(), *json)
         }
@@ -78,6 +82,19 @@ pub fn execute(cli: &Cli) -> Result<i32> {
         Command::Redact { id, pattern, replace, secret, rules, yes, json } => {
             redact(id, pattern, replace, *secret, rules, *yes, *json)
         }
+        Command::Share { id, out, secret, rules, yes, json } => {
+            share(id, out, *secret, rules.as_deref(), *yes, *json)
+        }
+        Command::Browse { port, lan, open } => browse(*port, *lan, *open),
+        Command::Insights { a, b, top, min_repeats, secrets, json, markdown } => insights(
+            a,
+            b.as_deref(),
+            *top,
+            *min_repeats,
+            secrets.as_deref(),
+            *json,
+            markdown.as_deref(),
+        ),
         Command::Doctor { json } => doctor(*json),
         Command::Inspect { id, no_secret, rules, pattern, apply, yes, json } => {
             inspect(id, !*no_secret, rules.as_deref(), pattern.as_deref(), *apply, *yes, *json)
@@ -611,17 +628,170 @@ impl RenderFlags {
     }
 }
 
+/// The format presets a goal selects (roadmap SDOC-060-002).
+#[derive(Debug, Clone, Copy)]
+struct GoalPlan {
+    gif: bool,
+    mp4: bool,
+    cast: bool,
+    web: bool,
+    md: bool,
+    export_json: bool,
+    chapters: bool,
+    no_full: bool,
+    frames: bool,
+    needs_ffmpeg: bool,
+    blurb: &'static str,
+}
+
+/// Map a goal name to its format presets. `None` for an unknown goal.
+fn goal_plan(goal: &str) -> Option<GoalPlan> {
+    let p = GoalPlan {
+        gif: false,
+        mp4: false,
+        cast: false,
+        web: false,
+        md: false,
+        export_json: false,
+        chapters: false,
+        no_full: false,
+        frames: false,
+        needs_ffmpeg: false,
+        blurb: "",
+    };
+    match goal {
+        "gif" => Some(GoalPlan {
+            gif: true,
+            needs_ffmpeg: true,
+            blurb: "a short visual demonstration",
+            ..p
+        }),
+        "video" => Some(GoalPlan { mp4: true, needs_ffmpeg: true, blurb: "video sharing", ..p }),
+        "cast" => Some(GoalPlan { cast: true, blurb: "terminal replay / asciinema interop", ..p }),
+        "web" => Some(GoalPlan { web: true, blurb: "portable browser playback", ..p }),
+        "docs" => Some(GoalPlan {
+            md: true,
+            export_json: true,
+            blurb: "documentation and machine processing",
+            ..p
+        }),
+        "chapters" => Some(GoalPlan {
+            mp4: true,
+            chapters: true,
+            // The codec is for the chapter videos: no extra full-session
+            // render (an explicit --mp4 without --chapters still exports one).
+            no_full: true,
+            needs_ffmpeg: true,
+            blurb: "one short video per chapter",
+            ..p
+        }),
+        "stills" => Some(GoalPlan { frames: true, blurb: "PNG stills at chapter boundaries", ..p }),
+        "all" => Some(GoalPlan {
+            gif: true,
+            mp4: true,
+            cast: true,
+            web: true,
+            md: true,
+            export_json: true,
+            needs_ffmpeg: true,
+            blurb: "every artifact",
+            ..p
+        }),
+        _ => None,
+    }
+}
+
+/// The set of valid goal names, for error messages.
+const GOAL_NAMES: &str = "gif, video, cast, web, docs, chapters, stills, all";
+
+/// Apply a goal's presets onto the flags (explicit flags add on top).
+fn apply_goal(flags: &mut RenderFlags, goal: &str) -> Result<()> {
+    let plan = goal_plan(goal)
+        .ok_or_else(|| anyhow::anyhow!("unknown goal `{goal}` (choose from: {GOAL_NAMES})"))?;
+    flags.gif = flags.gif || plan.gif;
+    flags.mp4 = flags.mp4 || plan.mp4;
+    flags.cast = flags.cast || plan.cast;
+    flags.web = flags.web || plan.web;
+    flags.md = flags.md || plan.md;
+    flags.export_json = flags.export_json || plan.export_json;
+    flags.chapters = flags.chapters || plan.chapters;
+    flags.no_full = flags.no_full || plan.no_full;
+    flags.frames = flags.frames || plan.frames;
+    Ok(())
+}
+
+/// `render --suggest`: print which goal fits this session and exit without
+/// exporting. Gives clear guidance and names the recovery step when a
+/// required dependency (ffmpeg) is missing.
+fn suggest_export(id: &str, _flags: &RenderFlags) -> Result<i32> {
+    let session = Session::open(id)?;
+    let meta = session.read_meta()?;
+    let events = session.read_events().unwrap_or_default();
+    let chapters = events.iter().filter(|e| matches!(e, sdoc_core::Event::Chapter { .. })).count();
+    let dur_s = meta.duration_ms.unwrap_or(0) as f64 / 1000.0;
+    let has_ffmpeg = find_in_path("ffmpeg").is_some();
+
+    // Recommend a goal from the session's own facts.
+    let rec = if !meta.video {
+        "cast" // journal-only: there is no video stream to render
+    } else if dur_s <= 15.0 {
+        "gif"
+    } else if chapters > 0 {
+        "chapters"
+    } else {
+        "video"
+    };
+    let plan = goal_plan(rec).expect("recommendations are valid goals");
+
+    println!("{} export guidance for {}", "●".red(), session.id().bold());
+    println!(
+        "  duration {} · {} chapter(s) · {}",
+        meta.duration_ms.map(fmt_duration).unwrap_or_else(|| "unknown".into()),
+        chapters,
+        if meta.video { "video capture" } else { "journal only (no video)" }
+    );
+    println!("  recommended goal: {} — {}", rec.bold(), plan.blurb);
+    println!("  command:      screendoc render {id} --goal {rec} --out <dir>");
+    if plan.needs_ffmpeg && !has_ffmpeg {
+        println!(
+            "{} {rec} needs ffmpeg, which is not installed. {hint}",
+            "⚠".yellow().bold(),
+            hint = install_hint("ffmpeg")
+        );
+        println!(
+            "{}",
+            "  ffmpeg-free alternative: --goal cast or --goal docs (no video required).".dimmed()
+        );
+    }
+    println!("{} goals: {GOAL_NAMES} (explicit --gif/--mp4/… flags add on top)", "note:".dimmed());
+    Ok(0)
+}
+
 /// `screendoc render <id>` — produce derived artifacts.
-fn render(id: Option<&str>, flags: RenderFlags, out: &Path) -> Result<i32> {
+fn render(
+    id: Option<&str>,
+    mut flags: RenderFlags,
+    out: &Path,
+    goal: Option<&str>,
+    suggest: bool,
+) -> Result<i32> {
     if flags.list_exporters {
         print!("{}", sdoc_render::capabilities_table());
         return Ok(0);
     }
     let id = id.ok_or_else(|| anyhow::anyhow!("a session id is required"))?;
 
+    // Apply the goal's format presets, then honor an explicit suggestion
+    // request (print guidance, export nothing).
+    if let Some(g) = goal {
+        apply_goal(&mut flags, g)?;
+    }
+    if suggest {
+        return suggest_export(id, &flags);
+    }
+
     let session = Session::open(id)?;
     let cfg = Config::load();
-    let mut flags = flags;
     if !flags.any() {
         let meta = session.read_meta()?;
         if !meta.video {
@@ -669,6 +839,255 @@ fn print_export_report(report: &sdoc_render::ExportReport) {
     for f in &report.failures {
         println!("{}", format!("✗ {}: {}", f.exporter.name(), f.error).red());
     }
+}
+
+/// `screendoc insights <a> [--b <id>]` — command success/failure rates,
+/// repeated failures and long-running commands, for one session or a pair.
+///
+/// Derived only from the recorded event log (no telemetry, no inference
+/// beyond it). Runtimes are labeled estimates; command text is masked with
+/// the shared secret policy (default `mask`).
+///
+/// Exit codes: 0 = insights computed, 2 = error.
+fn insights(
+    a: &str,
+    b: Option<&str>,
+    top: u32,
+    min_repeats: u32,
+    secrets: Option<&str>,
+    json: bool,
+    markdown: Option<&Path>,
+) -> Result<i32> {
+    match insights_inner(a, b, top, min_repeats, secrets, json, markdown) {
+        Ok(code) => Ok(code),
+        // The documented status for any error (main would map it to 1).
+        Err(e) => {
+            eprintln!("insights failed: {e:#}");
+            Ok(2)
+        }
+    }
+}
+
+fn insights_inner(
+    a: &str,
+    b: Option<&str>,
+    top: u32,
+    min_repeats: u32,
+    secrets: Option<&str>,
+    json: bool,
+    markdown: Option<&Path>,
+) -> Result<i32> {
+    use sdoc_core::insights::{
+        CompareInsights, InsightsOptions, SessionInsights, compare_insights, session_insights,
+    };
+    use sdoc_core::redact::SecretPolicy;
+
+    let policy = match secrets {
+        Some(p) => SecretPolicy::parse(p).map_err(|e| anyhow::anyhow!("{e}"))?,
+        None => SecretPolicy::Mask,
+    };
+    let opts =
+        InsightsOptions { top: top as usize, min_repeats: min_repeats as usize, secrets: policy };
+
+    // Compute the result (single or comparison).
+    let (single, cmp): (Option<SessionInsights>, Option<CompareInsights>) = match b {
+        None => (Some(session_insights(&Session::open(a)?, &opts)?), None),
+        Some(bid) => {
+            (None, Some(compare_insights(&Session::open(a)?, &Session::open(bid)?, &opts)?))
+        }
+    };
+
+    // Under `warn` nothing is masked: report the counts (the JSON form
+    // already carries `detections`) instead of silently leaving text in.
+    let warn = (policy == SecretPolicy::Warn).then(|| {
+        let det = match (&single, &cmp) {
+            (Some(s), _) => &s.detections,
+            (_, Some(c)) => &c.detections,
+            _ => &serde_json::Value::Null,
+        };
+        let n: u64 =
+            det.as_object().map(|o| o.values().filter_map(|v| v.as_u64()).sum()).unwrap_or(0);
+        (n > 0).then(|| {
+            format!("warning: {n} secret-looking string(s) were left unmasked (--secrets warn)")
+        })
+    });
+    let warn = warn.flatten();
+
+    // The machine-readable output.
+    if json {
+        let v = match (&cmp, &single) {
+            (_, Some(s)) => serde_json::to_value(s.to_json())?,
+            (Some(c), _) => serde_json::to_value(c.to_json())?,
+            _ => unreachable!(),
+        };
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(0);
+    }
+    // The issue-report Markdown document.
+    if let Some(file) = markdown {
+        let mut md = match (&cmp, &single) {
+            (Some(c), _) => insights_markdown_compare(c),
+            (_, Some(s)) => insights_markdown_single(s),
+            _ => unreachable!(),
+        } + "\n";
+        if let Some(w) = &warn {
+            md.push_str(&format!("\n> {w}\n"));
+        }
+        if file == Path::new("-") {
+            print!("{md}");
+        } else {
+            std::fs::write(file, md)?;
+            println!("{} {}", "✓".green().bold(), file.display().to_string().bold());
+        }
+        return Ok(0);
+    }
+
+    // The human summary.
+    match (&single, &cmp) {
+        (Some(s), _) => print_single_insights(s),
+        (None, Some(c)) => {
+            print_single_insights(&c.a);
+            print_single_insights(&c.b);
+            println!(
+                "{} outcome changes A→B: {} newly failing, {} now passing",
+                "●".red(),
+                c.newly_failed.len(),
+                c.now_passing.len()
+            );
+            for x in &c.newly_failed {
+                println!("  {} now fails: {x}", "✗".red());
+            }
+            for x in &c.now_passing {
+                println!("  {} passes again: {x}", "✓".green());
+            }
+        }
+        _ => unreachable!(),
+    }
+    if let Some(w) = &warn {
+        eprintln!("{}", w.yellow());
+    }
+    Ok(0)
+}
+
+/// A command as a Markdown code span that its own content cannot break:
+/// table pipes are escaped and the delimiter is a backtick run longer than
+/// any inside the text (CommonMark), padded when an edge is a backtick.
+fn md_code(text: &str) -> String {
+    let escaped = text.replace('|', "\\|").replace('\n', " ");
+    let mut longest = 0;
+    let mut cur = 0;
+    for ch in escaped.chars() {
+        if ch == '`' {
+            cur += 1;
+            longest = longest.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let fence = "`".repeat(longest + 1);
+    if escaped.starts_with('`') || escaped.ends_with('`') {
+        format!("{fence} {escaped} {fence}")
+    } else {
+        format!("{fence}{escaped}{fence}")
+    }
+}
+
+/// One session's insight summary, human-readable.
+fn print_single_insights(s: &sdoc_core::SessionInsights) {
+    let rate = (s.success_rate * 100.0).round();
+    println!(
+        "{} {} ({} commands): {} ok, {} failed, {} unknown — success {rate}%",
+        "●".red(),
+        s.session.bold(),
+        s.total_commands,
+        s.succeeded,
+        s.failed,
+        s.unknown
+    );
+    if !s.repeated_failures.is_empty() {
+        println!("  repeated failures:");
+        for r in &s.repeated_failures {
+            println!("    {} ×{} (last rc {})", r.command, r.failures, r.last_exit_code);
+        }
+    }
+    if !s.longest.is_empty() {
+        let parts: Vec<String> = s
+            .longest
+            .iter()
+            .map(|l| format!("{} (~{}s)", l.command, l.estimated_ms / 1000))
+            .collect();
+        println!("  longest (estimated): {}", parts.join(" · "));
+    }
+}
+
+/// An issue-report Markdown document for one session.
+fn insights_markdown_single(s: &sdoc_core::SessionInsights) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# Session insights — {}\n\n", s.session));
+    out.push_str(&format!(
+        "- commands: {total} (succeeded {ok}, failed {fail}, unknown {unk})\n",
+        total = s.total_commands,
+        ok = s.succeeded,
+        fail = s.failed,
+        unk = s.unknown
+    ));
+    out.push_str(&format!("- success rate (known outcomes): {:.1}%\n", s.success_rate * 100.0));
+    if !s.repeated_failures.is_empty() {
+        out.push_str("\n## Repeated failures\n\n");
+        out.push_str("| command | failures | last exit |\n|---|---|---|\n");
+        for r in &s.repeated_failures {
+            out.push_str(&format!(
+                "| {} | {} | {} |\n",
+                md_code(&r.command),
+                r.failures,
+                r.last_exit_code
+            ));
+        }
+    }
+    if !s.longest.is_empty() {
+        out.push_str("\n## Longest commands (estimated)\n\n");
+        out.push_str("| command | est. ms | seq |\n|---|---|---|\n");
+        for l in &s.longest {
+            out.push_str(&format!(
+                "| {} | {} | {} |\n",
+                md_code(&l.command),
+                l.estimated_ms,
+                l.seq
+            ));
+        }
+    }
+    out.push_str(
+        "\n_Runtimes are estimates (gap to the next command); command text is \
+         masked per the secret policy._\n",
+    );
+    out
+}
+
+/// An issue-report Markdown document comparing two sessions.
+fn insights_markdown_compare(c: &sdoc_core::CompareInsights) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# Session comparison — {} vs {}\n\n", c.a.session, c.b.session));
+    out.push_str(&format!("| | {} | {} |\n|---|---|---|\n", c.a.session, c.b.session));
+    out.push_str(&format!(
+        "| success rate | {:.1}% | {:.1}% |\n",
+        c.a.success_rate * 100.0,
+        c.b.success_rate * 100.0
+    ));
+    out.push_str(&format!("| failed commands | {} | {} |\n", c.a.failed, c.b.failed));
+    if !c.newly_failed.is_empty() || !c.now_passing.is_empty() {
+        out.push_str("\n## Outcome changes (A → B)\n\n");
+        for x in &c.newly_failed {
+            out.push_str(&format!("- newly failing: {}\n", md_code(x)));
+        }
+        for x in &c.now_passing {
+            out.push_str(&format!("- now passing: {}\n", md_code(x)));
+        }
+    }
+    out.push_str(
+        "\n_Runtimes are estimates; command text is masked per the secret \
+         policy._\n",
+    );
+    out
 }
 
 /// `screendoc diff <a> <b> [--output] [--ignore-volatile] [--secrets P] [--json]`.
@@ -1462,6 +1881,38 @@ fn serve(id: &str, port: Option<u16>, open: bool) -> Result<i32> {
     Ok(0)
 }
 
+/// `screendoc browse` — interactive session browser (loopback by default).
+///
+/// Serves the whole store with a paginated, keyboard-navigable list, a
+/// detail panel and a scoped player. The server is read-only; command
+/// actions (play/share/diff) are offered as copyable CLI hints, never as
+/// server-side writes. Ctrl-C stops it.
+fn browse(port: Option<u16>, lan: bool, open: bool) -> Result<i32> {
+    let cfg = Config::load();
+    let port = port.unwrap_or(cfg.port);
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let opts = sdoc_render::BrowseOptions { port, lan };
+    let server = rt
+        .block_on(sdoc_render::browse_server(&opts))
+        .with_context(|| format!("failed to start the session browser on port {port}"))?;
+    let url = sdoc_render::browse_url(&server.addr);
+    let lan_note = if lan {
+        format!("  {}{}", " (LAN: bound to every interface — trusted network only!)".yellow(), "")
+    } else {
+        String::new()
+    };
+    println!("{} session browser at {}\n  stop with Ctrl-C{lan_note}", "●".red(), url.cyan());
+    if open {
+        webbrowser::open(&url).ok();
+    }
+    let stop = sdoc_core::signal::flag();
+    while !stop.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(200));
+    }
+    println!("{}", "stopped.".dimmed());
+    Ok(0)
+}
+
 /// `screendoc stop` — rescue-finalize a tmux recording.
 fn stop(session: &Option<String>) -> Result<i32> {
     let sess = Session::resolve(session.as_deref())?;
@@ -1683,6 +2134,202 @@ fn inspect(
     } else {
         Ok(1)
     }
+}
+
+/// `screendoc share <id> [--out DIR] [--secret] [--rules FILE] [--yes] [--json]`.
+///
+/// Safe Share preparation (roadmap SDOC-060-003): inspect, stage a separate
+/// copy, redact the copy, re-inspect it, export only when clean, and write
+/// a manifest. The original session is never modified; an incomplete or
+/// still-dirty staged copy blocks the export (fail-closed).
+///
+/// Exit codes: 0 = bundle ready, 1 = redaction confirmation pending,
+/// 2 = preparation or export error, 3 = post-redaction checks failed.
+fn share(
+    id: &str,
+    out: &Path,
+    secret: bool,
+    rules_file: Option<&Path>,
+    yes: bool,
+    json: bool,
+) -> Result<i32> {
+    match share_inner(id, out, secret, rules_file, yes, json) {
+        Ok(code) => Ok(code),
+        // The documented status for any preparation or export error
+        // (main would otherwise map it to 1 = confirmation pending).
+        Err(e) => {
+            eprintln!("share failed: {e:#}");
+            Ok(2)
+        }
+    }
+}
+
+fn share_inner(
+    id: &str,
+    out: &Path,
+    secret: bool,
+    rules_file: Option<&Path>,
+    yes: bool,
+    json: bool,
+) -> Result<i32> {
+    use sdoc_core::inspect::inspect_session;
+    use sdoc_core::redact::{CompiledRule, parse_rules_file, secret_rules};
+    use sdoc_core::share::prepare_share;
+
+    // The redaction policy: built-in detectors and/or a rules file. A share
+    // never runs with no detectors: without an explicit policy the built-ins
+    // are the floor (a custom-only policy stays available via --rules).
+    let mut rule_list: Vec<CompiledRule> = Vec::new();
+    if secret || rules_file.is_none() {
+        rule_list.extend(secret_rules());
+    }
+    if let Some(f) = rules_file {
+        let text = std::fs::read_to_string(f)
+            .with_context(|| format!("failed to read rules file {}", f.display()))?;
+        rule_list.extend(parse_rules_file(&text)?);
+    }
+
+    // Step 1: inspect the original (fail-closed).
+    let session = Session::open(id).map_err(|e| anyhow::anyhow!("open session {id}: {e}"))?;
+    let pre = match inspect_session(&session, &rule_list) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("share failed: {e:#}");
+            return Ok(2);
+        }
+    };
+
+    // Step 2: findings with file/field/line context and masked previews.
+    let pending_flag = format!("--yes{}", if secret { " --secret" } else { "" });
+    if json {
+        if !pre.findings.is_empty() && !yes {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "id": id,
+                    "state": "confirmation-pending",
+                    "pre_findings": pre.findings.len(),
+                    "report": pre.to_json(false),
+                    "hint": "re-run with --yes to stage, redact and verify"
+                })
+            );
+            return Ok(1);
+        }
+    } else if !pre.findings.is_empty() {
+        println!(
+            "{} session {} has {} finding(s) under the chosen policy:",
+            "●".red(),
+            id.bold(),
+            pre.findings.len()
+        );
+        for f in &pre.findings {
+            println!("  {}:{} {:<10} [{}] {}", f.file, f.line, f.field, f.rule, f.preview);
+        }
+    }
+
+    // Step 3: redacting the staged copy is irreversible for that copy:
+    // confirm it explicitly when the policy will actually mask something.
+    if !pre.findings.is_empty() && !yes {
+        if !json {
+            println!(
+                "Re-run with {} to stage a copy, apply the policy to it and verify \
+                 (the original is never touched):",
+                pending_flag.bold()
+            );
+            println!(
+                "  screendoc share {id}{}{} --yes",
+                if secret { " --secret" } else { "" },
+                rules_file.map(|f| format!(" --rules {}", f.display())).unwrap_or_default()
+            );
+        }
+        return Ok(1);
+    }
+
+    // Steps 4-6: stage, redact the staged copy, re-inspect it.
+    let bundle = match prepare_share(id, out, &rule_list) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("share failed: {e:#}");
+            return Ok(2);
+        }
+    };
+
+    // Step 7: export only after the staged copy passed the required checks.
+    if !bundle.exportable() {
+        eprintln!(
+            "share blocked: the staged copy still carries {} finding(s) or an incomplete \
+             inspection; export refused (fail-closed).",
+            bundle.post_findings
+        );
+        return Ok(3);
+    }
+
+    let staged = Session::open_dir(&bundle.staged)?;
+    let cfg = sdoc_core::Config::load();
+    let exp_dir = bundle.bundle_dir.join("exports");
+    let opts = sdoc_render::ExportOptions::new(&exp_dir);
+    let exporters = [
+        sdoc_render::Exporter::Cast,
+        sdoc_render::Exporter::Markdown,
+        sdoc_render::Exporter::Json,
+        sdoc_render::Exporter::HtmlPlayer,
+    ];
+    let report = sdoc_render::export(&staged, &exporters, &opts, &cfg)?;
+    if let Some(err) = report.error() {
+        eprintln!("share blocked: {err:#}");
+        return Ok(2);
+    }
+
+    // Step 8: the manifest: what was included, which checks ran.
+    let exports: Vec<String> = report
+        .artifacts
+        .iter()
+        .map(|a| a.path.strip_prefix(&bundle.bundle_dir).unwrap_or(&a.path).display().to_string())
+        .collect();
+    let manifest = bundle.manifest(&exports);
+    let mpath = bundle.bundle_dir.join("share-manifest.json");
+    let text = serde_json::to_string_pretty(&manifest)?;
+    std::fs::write(&mpath, &text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mpath, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "id": id,
+                "state": "ready",
+                "bundle": bundle.bundle_dir.display().to_string(),
+                "manifest": mpath.display().to_string(),
+                "pre_findings": bundle.pre_findings,
+                "redactions": bundle.redactions,
+                "post_findings": bundle.post_findings,
+                "post_complete": bundle.post_complete,
+                "exports": exports,
+            })
+        );
+    } else {
+        println!("{} share bundle ready: {}", "✓".green().bold(), mpath.to_string_lossy().bold());
+        println!(
+            "  staged {} artifact(s), redacted {} occurrence(s); the original session was not modified.",
+            bundle.included.len(),
+            bundle.redactions
+        );
+        if let Some(warnings) = manifest["warnings"].as_array() {
+            for w in warnings.iter().filter_map(|v| v.as_str()) {
+                println!("  {} {w}", "⚠".yellow().bold());
+            }
+        }
+        println!(
+            "{}",
+            "  share the bundle directory (owner-only); review the exports before sending."
+                .dimmed()
+        );
+    }
+    Ok(0)
 }
 
 /// `screendoc recover [id] [--dry-run] [--json]`.
@@ -1939,6 +2586,8 @@ fn doctor(json: bool) -> Result<i32> {
     // findings both for "clean" and "inaccessible", so check separately.
     let store_readable =
         std::fs::read_dir(sdoc_core::session::data_root()).map(|_| true).unwrap_or(false);
+    let lock_selftest = sdoc_core::session::lock_selftest();
+    let foreign_locks = sdoc_core::session::foreign_lock_holders();
     if json {
         println!(
             "{}",
@@ -1959,6 +2608,11 @@ fn doctor(json: bool) -> Result<i32> {
                         "fix": f.fix,
                     }))
                     .collect::<Vec<_>>(),
+                "session_lock": {
+                    "selftest_ok": lock_selftest.is_ok(),
+                    "selftest_error": lock_selftest.as_ref().err().map(|e| e.to_string()),
+                    "foreign_lock_holders": foreign_locks,
+                }
             })
         );
         return Ok(0);
@@ -1992,6 +2646,43 @@ fn doctor(json: bool) -> Result<i32> {
         print_check("storage permissions", false);
         for finding in &storage {
             println!("  {finding}");
+        }
+    }
+
+    // Session locks: can the filesystem even hold one, and is an older
+    // screendoc version holding a foreign one right now?
+    match &lock_selftest {
+        Ok(()) => print_check("advisory session locking", true),
+        Err(e) => {
+            print_check("advisory session locking", false);
+            println!("  {e}");
+            println!(
+                "  hint:    concurrent writers may not be serialized on this filesystem \
+                 (network/remote?); keep the store on local disk, or accept the risk."
+            );
+        }
+    }
+    if foreign_locks.is_empty() {
+        print_check("session locks", true);
+    } else {
+        print_check("session locks", false);
+        // Counts, not ids: a lock file's id adds nothing to the advice
+        // (stop older processes), and `--json` carries the per-session
+        // detail for scripts.
+        let live = foreign_locks.iter().filter(|f| f.may_be_active).count();
+        let aged = foreign_locks.len() - live;
+        if live > 0 {
+            println!(
+                "  {live} lock file(s) may belong to a live older screendoc (v0.5.2 or \
+                 earlier): wait for it to finish — this build refuses to take those locks"
+            );
+        }
+        if aged > 0 {
+            println!(
+                "  {aged} older lock file(s) are over five minutes old: crash leftovers or \
+                 idle writers; the next operation reclaims them, so stop older screendoc \
+                 processes before switching versions"
+            );
         }
     }
 
@@ -2105,7 +2796,20 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{civil_from_days, extract_excerpt, fmt_started, replay_event};
+    use super::{civil_from_days, extract_excerpt, fmt_started, md_code, replay_event};
+
+    #[test]
+    fn markdown_code_spans_cannot_be_broken_by_their_content() {
+        assert_eq!(md_code("ls -la"), "`ls -la`");
+        // A table delimiter is escaped even inside the span.
+        assert_eq!(md_code("a | b"), "`a \\| b`");
+        // The fence is always longer than any backtick run inside.
+        assert_eq!(md_code("x `y` z"), "``x `y` z``");
+        // An edge backtick needs the padded form.
+        assert_eq!(md_code("`edge`"), "`` `edge` ``");
+        // A newline would end the table row.
+        assert_eq!(md_code("two\nlines"), "`two lines`");
+    }
 
     #[test]
     fn civil_dates() {
@@ -2167,5 +2871,56 @@ mod tests {
         std::str::from_utf8(ex.as_bytes()).expect("valid utf-8");
         // Empty needle falls back to a context window from 0.
         assert!(!extract_excerpt("abc", "").is_empty());
+    }
+
+    // --- guided export (roadmap SDOC-060-002) ---
+
+    #[test]
+    fn goal_plans_select_sane_exporters() {
+        use super::{GOAL_NAMES, goal_plan};
+        // Every advertised goal must actually resolve.
+        for g in GOAL_NAMES.split(", ").map(str::trim) {
+            assert!(goal_plan(g).is_some(), "goal `{g}` must be valid");
+        }
+        let gif = goal_plan("gif").unwrap();
+        assert!(gif.gif && gif.needs_ffmpeg && !gif.cast);
+        let cast = goal_plan("cast").unwrap();
+        assert!(cast.cast && !cast.needs_ffmpeg, "cast must not need ffmpeg");
+        let docs = goal_plan("docs").unwrap();
+        assert!(docs.md && docs.export_json && !docs.needs_ffmpeg);
+        let stills = goal_plan("stills").unwrap();
+        assert!(
+            stills.frames && !stills.mp4 && !stills.chapters && !stills.needs_ffmpeg,
+            "stills are PNG frames only: no video encoding (and so no ffmpeg)"
+        );
+        // Unknown goals are refused, not guessed.
+        assert!(goal_plan("banana").is_none());
+    }
+
+    #[test]
+    fn apply_goal_adds_on_top_of_explicit_flags() {
+        use super::apply_goal;
+        use crate::cli::ExportArgs;
+        // Start from an all-off flag set, add a goal, and confirm it selects
+        // the right exporters.
+        let mut flags = super::RenderFlags::from_export(&ExportArgs::default(), false);
+        apply_goal(&mut flags, "gif").unwrap();
+        assert!(flags.gif, "the gif goal must enable the gif exporter");
+        // A second goal adds on top rather than replacing.
+        apply_goal(&mut flags, "docs").unwrap();
+        assert!(flags.gif && flags.md, "goals must be additive");
+        // An explicit flag survives a goal that does not set it.
+        flags.cast = true;
+        apply_goal(&mut flags, "web").unwrap();
+        assert!(flags.cast && flags.web, "explicit flags must survive a goal");
+    }
+
+    #[test]
+    fn apply_goal_rejects_unknown_goals() {
+        use super::apply_goal;
+        use crate::cli::ExportArgs;
+        let mut flags = super::RenderFlags::from_export(&ExportArgs::default(), false);
+        let err = apply_goal(&mut flags, "nope").unwrap_err();
+        assert!(err.to_string().contains("unknown goal"), "{err}");
     }
 }

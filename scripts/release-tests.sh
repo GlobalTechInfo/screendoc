@@ -67,8 +67,18 @@ check "guard: older tag is refused" 3 -- "$GUARD" 0.5.2 0.5.3
 check "guard: a prerelease is below its release" 3 -- "$GUARD" 0.5.3-rc1 0.5.3
 check "guard: a release beats its prerelease" 0 -- "$GUARD" 0.5.3 0.5.3-rc1
 check "guard: equal is refused" 3 -- "$GUARD" 0.5.3 0.5.3
+check "guard: equal prerelease is refused" 3 -- "$GUARD" 0.5.3-rc1 0.5.3-rc1
 check "guard: numeric, not lexicographic" 0 -- "$GUARD" 0.10.0 0.9.9
+check "guard: numeric prerelease compares numerically" 0 -- "$GUARD" 0.5.3-10 0.5.3-9
+check "guard: numeric prerelease below is refused" 3 -- "$GUARD" 0.5.3-9 0.5.3-10
+check "guard: dot-separated identifiers compare one by one" 0 -- "$GUARD" 0.5.3-2 0.5.3-1.1
+check "guard: dot-separated identifiers, older is refused" 3 -- "$GUARD" 0.5.3-1.1 0.5.3-2
+check "guard: huge numeric identifiers are unbounded" 0 -- "$GUARD" 0.5.3-9223372036854775808 0.5.3-9223372036854775807
+check "guard: huge numeric identifiers, older is refused" 3 -- "$GUARD" 0.5.3-9223372036854775807 0.5.3-9223372036854775808
+check "guard: text prerelease order" 0 -- "$GUARD" 0.5.3-rc2 0.5.3-rc1
+check "guard: numeric identifier sorts below alphanumeric" 3 -- "$GUARD" 0.5.3-1 0.5.3-alpha
 check "guard: usage error" 2 -- "$GUARD" 1.2.3
+check "guard: v-prefixed forms" 0 -- "$GUARD" v0.6.0 v0.5.3-rc1
 
 d="$(mkrepo)"
 check "clean tree passes" 0 -- "$PREFLIGHT" 1.2.3 "$d"

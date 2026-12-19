@@ -105,6 +105,24 @@ jobs:
       # tmux/ffmpeg-dependent tests self-skip when the tool is absent, so a
       # platform that lacks one simply exercises the other paths.
 
+  upgrade-compat:
+    # v0.5.2 -> main data compatibility (SDOC-053-UPGRADE-001): build this
+    # tree, then prove every capability still works on a store created by
+    # the released v0.5.2 binary, and that read-only ops never rewrite a
+    # session's files. Linux only: the script auto-downloads the Linux
+    # v0.5.2 asset (macOS/Windows/Termux are covered by release validation).
+    needs: [test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.8.2
+      - run: cargo build
+      - run: ./scripts/upgrade-compat.sh --current ./target/debug/screendoc
+
   build:
     needs: [test]
     strategy:
@@ -189,6 +207,8 @@ jobs:
         run: for f in scripts/*.sh examples/*.sh examples/ci/*.sh; do bash -n "$f"; done
       - name: release preflight tests (dirty tree, version, tags)
         run: ./scripts/release-tests.sh
+      - name: web UI accessibility markers (player + browser)
+        run: ./scripts/ui-a11y-check.sh
       - name: the Homebrew formula is not older than main
         run: |
           git fetch --depth 1 origin main
@@ -200,6 +220,49 @@ jobs:
             exit 1
           fi
           echo "formula $PR_V vs main ${MAIN_V:-none}: ok"
+
+  formula:
+    # A supported Homebrew host: the formula parses, its style is clean, and
+    # every url/sha256 pair points at the real release asset it claims to.
+    # (Cross-compiling elsewhere is not evidence of a working formula.)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+      - name: brew style the formula (as installed from a tap)
+        run: |
+          brew tap-new --no-git local/screendoc
+          tap="$(brew --repository local/screendoc)"
+          cp packaging/homebrew/screendoc.rb "$tap/Formula/"
+          brew style "$tap/Formula/screendoc.rb"
+      - name: formula URLs and checksums match the published release assets
+        run: |
+          F=packaging/homebrew/screendoc.rb
+          ver=$(sed -n 's/^ *version "\(.*\)".*/\1/p' "$F" | head -n1)
+          [ -n "$ver" ] || { echo "error: no version line in the formula" >&2; exit 1; }
+          # (url, sha256) pairs as written in the formula, in order; the
+          # urls interpolate the formula version.
+          lines=$(grep -E '^\s*(url|sha256) "' "$F")
+          [ -n "$lines" ] || { echo "error: no url/sha256 lines found in the formula" >&2; exit 1; }
+          url=""
+          while IFS= read -r l; do
+            case "$l" in
+              *"url "*)
+                [ -z "$url" ] || { echo "error: url without a sha256: $url" >&2; exit 1; }
+                url="${l#*\"}"; url="${url%%\"*}"; url="${url//\#\{version\}/$ver}" ;;
+              *"sha256 "*)
+                want="${l#*\"}"; want="${want%%\"*}"
+                [ -n "$url" ] || { echo "error: sha256 without a url: $l" >&2; exit 1; }
+                tmp="$(mktemp)"
+                curl -fsSL "$url" -o "$tmp" || { echo "error: asset not reachable: $url" >&2; exit 1; }
+                got="$(shasum -a 256 "$tmp" | awk '{print $1}')"
+                rm -f "$tmp"
+                [ "$got" = "$want" ] || { echo "error: checksum mismatch for $url (want $want, got $got)" >&2; exit 1; }
+                echo "ok: ${url##*/} sha256 $got"
+                url="" ;;
+            esac
+          done <<< "$lines"
+          [ -z "$url" ] || { echo "error: last url has no sha256: $url" >&2; exit 1; }
+          echo "formula checksums for v$ver verified against the published assets"
 
   script-analysis-windows:
     runs-on: windows-latest
