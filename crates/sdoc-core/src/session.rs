@@ -3039,8 +3039,15 @@ mod tests {
                 match crate::redact::redact_session_rules(&sess, &crate::redact::secret_rules()) {
                     Ok(_) => {}
                     // The documented fail-closed abort: an append landed
-                    // between the compute and the commit. Nothing was lost.
-                    Err(e) if e.to_string().contains("changed during redaction") => aborted += 1,
+                    // between the compute and the commit. Nothing is lost,
+                    // but its journal must be resolved before a retry.
+                    Err(e) if e.to_string().contains("changed during redaction") => {
+                        aborted += 1;
+                        Session::open_dir(&d2)
+                            .expect("open")
+                            .recover(false, true)
+                            .expect("recover after an aborted redaction");
+                    }
                     Err(e) => panic!("redact failed unexpectedly: {e}"),
                 }
             }
