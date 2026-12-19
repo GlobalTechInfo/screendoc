@@ -388,3 +388,41 @@ jobs:
             -- --warm-up-time 1 --measurement-time 2 --sample-size 10
           cargo bench -p sdoc-render --bench render \
             -- --warm-up-time 1 --measurement-time 2 --sample-size 10
+
+  # The single required check for main (the branch ruleset requires the
+  # `ci` context): green only when every job above is green or skipped.
+  ci:
+    if: always()
+    needs:
+      [
+        secrets,
+        fmt,
+        clippy,
+        test,
+        upgrade-compat,
+        build,
+        compile-cross,
+        audit,
+        scripts,
+        formula,
+        script-analysis-windows,
+        docs-site,
+        doc,
+        msrv,
+        coverage,
+        udeps,
+        examples,
+        bench,
+      ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: All required jobs passed
+        run: |
+          results="${{ join(needs.*.result, ',') }}"
+          for r in ${results//,/ }; do
+            if [ "$r" != "success" ] && [ "$r" != "skipped" ]; then
+              echo "a required job did not pass ($results)" >&2
+              exit 1
+            fi
+          done
+          echo "all CI jobs passed"
