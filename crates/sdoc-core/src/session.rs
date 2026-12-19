@@ -1668,7 +1668,22 @@ pub(crate) fn with_session_lock_timeout<T>(
     //   - no pid can be read: refuse (liveness unknown), with a procedure;
     //   - an old file whose holder pid is provably gone: reclaim.
     if let Ok(content) = fs::read_to_string(&path) {
-        let content = content.trim();
+        let mut content = content.trim().to_string();
+        if content.is_empty() && preexisting {
+            // A writer truncates the file just before rewriting its marker
+            // (and an older writer creates it before writing its token):
+            // give it a moment to finish instead of refusing mid-write.
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if let Ok(c) = fs::read_to_string(&path)
+                    && !c.trim().is_empty()
+                {
+                    content = c.trim().to_string();
+                    break;
+                }
+            }
+        }
+        let content = content.as_str();
         let fresh = fs::metadata(&path)
             .and_then(|m| m.modified())
             .map(|t| t.elapsed().map(|d| d.as_secs() < STALE_LOCK_SECS).unwrap_or(true))
