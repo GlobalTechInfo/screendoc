@@ -13,6 +13,58 @@ All notable changes to this project are documented in this file, following
   screendoc processes, not arbitrary programs, and a mixed-version pair
   (0.5.2 with this build) is not mutually excluding during an operation.
 
+### Security
+
+- Mixed-version lock guard: the lock file now carries a version marker
+  (with holder pid and acquisition time). A fresh lock file whose content
+  is not from this lock generation may belong to a live v0.5.2-or-older
+  process (whose lock was the file itself); screendoc now refuses to
+  proceed and says so, instead of silently reclaiming it. Aged files are
+  still reclaimed after the same 5-minute stale window.
+- Threads within one process are serialized on a per-session gate before
+  the OS lock (advisory locks are per process on Windows), so concurrent
+  in-process writers can no longer time out against each other.
+- Lock wait is bounded (10 s default) and the timeout error names the
+  session, how long was waited, and the likely causes.
+
+### Known limitation
+
+- Do not run two screendoc versions concurrently against the same store.
+  The guard detects an older process that holds its file-based lock and
+  fails closed; it cannot detect an older process writing while holding
+  no lock, or vice versa. Use one binary version per store; stop every
+  screendoc process (recordings, hooks, automation), then switch the
+  installed version. Downgrading is data-safe: the store layout is
+  unchanged, and the lock marker is lock state, not session data.
+
+### Added
+
+- `screendoc share` (roadmap SDOC-060-003, Safe Share): one guided loop
+  from a recording to a verified safe copy — fail-closed inspection, a
+  separate owner-only staging copy, redaction of the copy (never the
+  original), re-inspection of the staged bytes, exports written only when
+  clean, and a `share-manifest.json` that records what was included, which
+  checks ran, and the source digests. Local context (cwd, shell, title,
+  Git details) is stripped from shared metadata; the key file is never
+  bundled; unreadable artifacts and symlinked artifacts block the share.
+- `screendoc browse` (roadmap SDOC-060-001, interactive session browser):
+  a loopback-only web UI over the whole store — a paginated, keyboard-
+  navigable list with search and status/mode/encryption filters, a detail
+  panel with masked command previews, and a per-session player. `--lan`
+  is an explicit opt-in to bind every interface. The player gained
+  shareable `?t=` time links, a `?` keyboard-help dialog, and explicit
+  load-failure / empty-output states (SDOC-060-004).
+- `screendoc insights` (roadmap SDOC-060-005): command success/failure
+  rates, repeated failures and long-running commands for one session or a
+  pair (`--b`), with `--json` (stable schema) and `--markdown` issue-report
+  output. Runtimes are labeled estimates; command text is masked.
+- `screendoc render --goal <gif|video|cast|web|docs|chapters|stills|all>`
+  and `--suggest` (roadmap SDOC-060-002): goal presets that pick the right
+  exporters, plus guidance that reads the session's own facts and names
+  the recovery step when ffmpeg is missing.
+- `scripts/upgrade-compat.sh` (roadmap SDOC-053-UPGRADE-001): v0.5.2 ->
+  current data-compatibility fixtures; CI runs it on Linux.
+
 ## [0.5.2] - 2026-12-16
 
 Release-readiness and security maintenance.

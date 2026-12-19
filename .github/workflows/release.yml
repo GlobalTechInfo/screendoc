@@ -293,8 +293,28 @@ jobs:
             dist/screendoc-*-${{ matrix.arch }}-linux.deb
             dist/screendoc-*-${{ matrix.arch }}-linux.rpm
 
+  # No release is cut with a failing required check: the tag's tree must
+  # pass the preflight gates (clean tree, version match, changelog entry,
+  # docs) and the script/self-check suites before anything publishes. The
+  # full CI suite (tests, fuzz, CodeQL, coverage) runs on the tag commit
+  # itself and is enforced by branch protection.
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+      - run: sudo apt-get install -y shellcheck
+      - name: release preflight (clean tag tree, version, changelog, docs)
+        run: ./scripts/release-preflight.sh "${GITHUB_REF#refs/tags/}" . --tagged
+      - name: script and self-check suites
+        run: |
+          ./scripts/release-tests.sh
+          ./scripts/ui-a11y-check.sh
+          shellcheck -S warning scripts/*.sh
+
+  # The published release: artifacts are staged, signed, verified and
+  # published only after the gate passes.
   publish:
-    needs: [build, static-musl, distro]
+    needs: [build, static-musl, distro, gate]
     runs-on: ubuntu-latest
     permissions:
       contents: write

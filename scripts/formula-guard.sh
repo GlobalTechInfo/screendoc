@@ -28,7 +28,8 @@ fi
 
 vp="$(pre "$V")"
 mp="$(pre "$M")"
-# Same core: a release beats a prerelease; two prereleases compare as text.
+# Same core: a release beats a prerelease; two prereleases compare by
+# SemVer identifier rules.
 if [ -z "$vp" ] && [ -n "$mp" ]; then
   exit 0
 fi
@@ -38,7 +39,23 @@ fi
 if [ -z "$vp" ]; then
   exit 3 # identical
 fi
-if [[ "$vp" > "$mp" ]]; then
+# Both carry a prerelease. An all-digit identifier is a *numeric*
+# identifier: numerics compare numerically (10 > 9, unlike text, where
+# "10" < "9") and sort below any alphanumeric identifier.
+cls() { case "$1" in *[!0-9]*) printf 'a' ;; *) printf 'n' ;; esac; }
+cv="$(cls "$vp")"
+cm="$(cls "$mp")"
+if [ "$cv" = "$cm" ]; then
+  if [ "$cv" = "n" ]; then
+    [ "$vp" -gt "$mp" ] || exit 3
+  else
+    [[ "$vp" > "$mp" ]] || exit 3
+  fi
+  exit 0
+fi
+# Different classes: numeric sorts below alphanumeric, so V is newer only
+# when it is the alphanumeric one.
+if [ "$cv" = "a" ] && [ "$cm" = "n" ]; then
   exit 0
 fi
 exit 3

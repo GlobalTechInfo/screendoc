@@ -35,6 +35,21 @@ Options and arguments:
 - `--session <SESSION>`: Session id (default: active session)
 - `<TITLE>`: The annotation text
 
+### `screendoc browse`
+
+Browse sessions in a local web browser: list, search, filter, open
+
+```
+Usage: screendoc browse [OPTIONS]
+```
+
+Options and arguments:
+
+- `-h, --help`: Print help (see more with '--help')
+- `--lan`: Bind to every interface (0.0.0.0) instead of loopback only. The browser can read this machine's sessions: use only on a trusted network (default: `false`)
+- `--open`: Open the browser in your default browser (default: print the URL) (default: `false`)
+- `--port <PORT>`: Port to bind (default from config; 0 = pick one)
+
 ### `screendoc chapter`
 
 Add a manual chapter marker to the active session
@@ -233,6 +248,25 @@ Options and arguments:
 - `--json`: Print only the new session id as JSON (machine output) (default: `false`)
 - `--title <TITLE>`: A title to attach to the session
 
+### `screendoc insights`
+
+Session insights: command success rates, repeated failures and long-running commands, for one session or a pair
+
+```
+Usage: screendoc insights [OPTIONS] <A>
+```
+
+Options and arguments:
+
+- `<A>`: Session A (also the session to inspect alone without --b)
+- `--b <B>`: Session B, for a comparison
+- `-h, --help`: Print help (see more with '--help')
+- `--json`: Machine-readable JSON output (default: `false`)
+- `--markdown <FILE>`: Write an issue-report Markdown document to FILE (`-` = stdout)
+- `--min-repeats <MIN_REPEATS>`: How many failures make a command "repeated" (default: `2`)
+- `--secrets <POLICY>`: Secret policy for command text (`mask` (default), `warn`, `allow`)
+- `--top <TOP>`: How many of the longest commands to report (default: `5`)
+
 ### `screendoc inspect`
 
 Preflight a session before sharing: scan for likely secrets
@@ -412,6 +446,7 @@ Options and arguments:
 - `--frames`: Emit a PNG still at each chapter boundary and the final frame (default: `false`)
 - `--gif`: Produce a GIF (default: `false`)
 - `--gif-fps <GIF_FPS>`: Override the GIF frame rate
+- `--goal <GOAL>`: Pick a goal instead of individual formats: `gif`, `video`, `cast`, `web`, `docs`, `chapters`, `stills` or `all`. Explicit format flags still work and add on top of the goal
 - `-h, --help`: Print help
 - `<ID>`: The session id (not needed with --list-exporters)
 - `--idle-limit <IDLE_LIMIT>`: Idle-time limit in seconds (0 disables compression)
@@ -423,6 +458,7 @@ Options and arguments:
 - `--no-full`: With `--chapters`, skip the full-session video (default: `false`)
 - `--out <OUT>`: Output directory (default: `.`)
 - `--speed <SPEED>`: Playback speed multiplier (1.0 = real time, 2.0 = 2× faster)
+- `--suggest`: Print which goal fits this session (duration, chapters, ffmpeg) and exit without exporting (default: `false`)
 - `--web`: Produce a self-contained shareable web player (.html) (default: `false`)
 - `--webm`: Produce a WebM (VP9) (default: `false`)
 
@@ -469,6 +505,24 @@ Options and arguments:
 - `<ID>`: The session id
 - `--open`: Open the player in the default browser (default: `false`)
 - `--port <PORT>`: Port to bind (default from config)
+
+### `screendoc share`
+
+Prepare a redacted, verified, shareable copy of a session (Safe Share)
+
+```
+Usage: screendoc share [OPTIONS] <ID>
+```
+
+Options and arguments:
+
+- `-h, --help`: Print help (see more with '--help')
+- `<ID>`: The session to share
+- `--json`: Machine-readable output (the bundle's JSON and manifest path) (default: `false`)
+- `--out <OUT>`: Where to place the share bundle (default `./screendoc-share`) (default: `screendoc-share`)
+- `--rules <FILE>`: Redact with a rules file: one rule per line, `regex` or `regex<TAB>replacement` (`#` comments allowed)
+- `--secret`: Redact with the built-in high-precision secret detectors (cloud keys, VCS tokens, private-key blocks, …) (default: `false`)
+- `--yes`: Confirm the irreversible redaction of the staged copy (default: `false`)
 
 ### `screendoc stats`
 

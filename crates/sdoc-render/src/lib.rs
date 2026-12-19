@@ -5,6 +5,8 @@
 //! events into derived artifacts: animated GIF/MP4 (via `ffmpeg`), an
 //! exported cast copy, and a browser-based live player.
 
+/// Interactive session browser (list, detail, scoped player, loopback-only).
+pub mod browse;
 /// Reusable exporter architecture (one contract, static dispatch).
 pub mod export;
 /// Frame rasterization, cast parsing, and color palettes.
@@ -18,6 +20,7 @@ pub mod video;
 /// Standalone (self-contained) web player export.
 pub mod web;
 
+pub use browse::{BrowseOptions, Browser, browse_server, browse_url};
 pub use export::{
     Artifact, Capabilities, ExportFailure, ExportOptions, ExportReport, Exporter, SessionView,
     VideoExport, capabilities_table, export,

@@ -33,17 +33,46 @@ ffmpeg is absent). Required checks are never skipped.
 
 | target | how | validated on |
 |---|---|---|
-| Debian/Ubuntu x86_64 (glibc) | release tarball / `.deb` | every release (smoke report recorded) |
+| Debian/Ubuntu x86_64 (glibc) | release tarball / `.deb` | every release (smoke report + `upgrade-compat` output recorded) |
 | Linux aarch64 | release tarball / `.deb` | real hardware or a documented emulated target; otherwise an exception |
 | Linux musl static | `scripts/build-static.sh` output | a compatible musl environment; otherwise an exception |
-| macOS arm64 / x86_64 | release tarball | a real Mac (manual); otherwise an exception |
-| Windows MSVC | the `.zip`, PowerShell installer | a real Windows machine (manual: doctor, recording, ACL tests run in CI); otherwise an exception |
+| macOS arm64 / x86_64 | release tarball | a real Mac (manual: doctor, recording, render, lock contention); otherwise an exception |
+| Windows x86_64 | the `.zip`, PowerShell installer | a real Windows machine (manual: doctor, recording, ACL + lock contention checks); otherwise an exception |
 | Termux Android aarch64 | the one-line installer | a real Termux device (manual); Termux support is only claimed for a release once recorded |
+| Homebrew | `brew install screendoc` | a supported Homebrew host: install, `--version`, `brew test` (the formula's live URL/checksums are verified in CI every push) |
 | tmux workflow | any host with tmux | automated in the smoke script |
 | no-ffmpeg host | any host without ffmpeg | non-video exports pass, video fails clearly |
 
 CI runners (Linux/macOS/Windows) run the full test suites; they do not
 replace installing and exercising the published artifact on real targets.
+
+## Upgrade compatibility (v0.5.2 -> this release)
+
+`scripts/upgrade-compat.sh` builds this tree, creates a fixture store with
+the released v0.5.2 binary (plaintext, encrypted, chapters/bookmarks, a
+redaction target, an interrupted session), then re-runs every capability
+against that store with the new binary. It fails if read-only operations
+rewrite a session's files, if the encryption key or permissions stop
+working, or if any operation regresses. It runs in CI on Linux; record
+its output in the release notes.
+
+```sh
+scripts/upgrade-compat.sh --current ./target/debug/screendoc
+```
+
+## Downgrade behavior
+
+The on-disk store layout did not change in this release; a v0.5.3 store is
+readable by v0.5.2 (sessions, keys, encryption and recovery all remain
+compatible). The only new persistent artifact is the lock-file marker,
+which is lock state, not session data.
+
+Downgrading is therefore data-safe, **but running an older and a newer
+screendoc concurrently against one store is not safe in either
+direction**: the two lock generations do not mutually exclude each other
+(the new build refuses a live older lock file; an older build does not
+know about the marker). Stop every screendoc process (recordings, hooks,
+automation) before switching the installed version, then start it again.
 
 ## Manual checks per release
 

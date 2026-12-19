@@ -208,6 +208,15 @@ pub enum Command {
         /// Output directory.
         #[arg(long, default_value = ".")]
         out: PathBuf,
+        /// Pick a goal instead of individual formats: `gif`, `video`,
+        /// `cast`, `web`, `docs`, `chapters`, `stills` or `all`. Explicit
+        /// format flags still work and add on top of the goal.
+        #[arg(long, value_name = "GOAL")]
+        goal: Option<String>,
+        /// Print which goal fits this session (duration, chapters, ffmpeg)
+        /// and exit without exporting.
+        #[arg(long)]
+        suggest: bool,
     },
 
     /// Compare two sessions (commands, optionally normalized output).
@@ -408,6 +417,85 @@ pub enum Command {
         /// Print a per-rule summary as JSON (machine output).
         #[arg(long)]
         json: bool,
+    },
+
+    /// Prepare a redacted, verified, shareable copy of a session (Safe Share).
+    ///
+    /// Stages a separate copy, applies the redaction policy to that copy
+    /// (never the original), re-inspects it, exports only if it is clean,
+    /// and writes a share manifest describing what was included and which
+    /// checks ran. The original session is never modified.
+    ///
+    /// Exit codes: 0 = bundle ready, 1 = redaction confirmation pending,
+    /// 2 = preparation or export error, 3 = post-redaction checks failed.
+    Share {
+        /// The session to share.
+        id: String,
+        /// Where to place the share bundle (default `./screendoc-share`).
+        #[arg(long, default_value = "screendoc-share")]
+        out: PathBuf,
+        /// Redact with the built-in high-precision secret detectors
+        /// (cloud keys, VCS tokens, private-key blocks, …).
+        #[arg(long)]
+        secret: bool,
+        /// Redact with a rules file: one rule per line,
+        /// `regex` or `regex<TAB>replacement` (`#` comments allowed).
+        #[arg(long, value_name = "FILE")]
+        rules: Option<PathBuf>,
+        /// Confirm the irreversible redaction of the staged copy.
+        #[arg(long)]
+        yes: bool,
+        /// Machine-readable output (the bundle's JSON and manifest path).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Browse sessions in a local web browser: list, search, filter, open.
+    ///
+    /// Serves the whole store on loopback (`127.0.0.1`) with a paginated,
+    /// keyboard-navigable list, a detail panel and a per-session player.
+    /// `--lan` is an explicit opt-in to bind every interface instead.
+    Browse {
+        /// Port to bind (default from config; 0 = pick one).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Bind to every interface (0.0.0.0) instead of loopback only.
+        /// The browser can read this machine's sessions: use only on a
+        /// trusted network.
+        #[arg(long)]
+        lan: bool,
+        /// Open the browser in your default browser (default: print the URL).
+        #[arg(long)]
+        open: bool,
+    },
+
+    /// Session insights: command success rates, repeated failures and
+    /// long-running commands, for one session or a pair.
+    ///
+    /// Derived only from the recorded events (no telemetry); runtimes are
+    /// labeled estimates; command text is masked with the secret policy.
+    Insights {
+        /// Session A (also the session to inspect alone without --b).
+        a: String,
+        /// Session B, for a comparison.
+        #[arg(long)]
+        b: Option<String>,
+        /// How many of the longest commands to report.
+        #[arg(long, default_value = "5")]
+        top: u32,
+        /// How many failures make a command "repeated".
+        #[arg(long, default_value = "2")]
+        min_repeats: u32,
+        /// Secret policy for command text (`mask` (default), `warn`,
+        /// `allow`).
+        #[arg(long, value_name = "POLICY")]
+        secrets: Option<String>,
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Write an issue-report Markdown document to FILE (`-` = stdout).
+        #[arg(long, value_name = "FILE")]
+        markdown: Option<PathBuf>,
     },
 
     /// Check dependencies and the screendoc environment.

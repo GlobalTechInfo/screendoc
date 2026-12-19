@@ -338,6 +338,31 @@ impl Session {
         Ok(Self { id: id.to_string(), dir, encrypted })
     }
 
+    /// Open a session from an explicit directory, outside the default
+    /// store.
+    ///
+    /// Used by the Safe Share staging area: a staged copy lives in a
+    /// bundle directory the user chose, not in the store, but must remain
+    /// a valid, inspectable and exportable session. The id is read from
+    /// `meta.json` (the directory name is not trusted).
+    pub fn open_dir(dir: &Path) -> Result<Self> {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            _ => {
+                return Err(CoreError::SessionNotFound(dir.display().to_string()));
+            }
+        }
+        let meta_path = dir.join("meta.json");
+        if !meta_path.is_file() {
+            return Err(CoreError::SessionNotFound(dir.display().to_string()));
+        }
+        let meta: Meta = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+        Self::validate_id(&meta.id)?;
+        cleanup_stale_temp(dir);
+        let encrypted = Self::is_encrypted_in(dir);
+        Ok(Self { id: meta.id, dir: dir.to_path_buf(), encrypted })
+    }
+
     /// Whether this session's content files are encrypted at rest.
     ///
     /// Detected via the `encrypted` sidecar so it works without the key.
@@ -1513,18 +1538,54 @@ pub(crate) fn cast_line_problem(line: &str) -> Option<String> {
 ///
 /// Shell hooks append from several short-lived processes; the encrypted log
 /// append is a read-modify-write (sequence numbers), so writers must not
-/// interleave. The lock is a file created with `create_new` (atomic);
-/// a crashed holder is detected by age and removed. Readers never take it.
+/// interleave. The lock is an advisory OS lock on the lock file: a crashed
+/// holder is released by the OS (no stale-lock races), and readers never
+/// take it. The lock excludes other screendoc processes, not arbitrary
+/// programs; a v0.5.2-or-older process does not hold this lock, so a
+/// fresh foreign lock file is refused (see [`LOCK_MARKER`]) and a mixed
+/// version of screendoc must not be used against one store concurrently.
+/// Content written to the lock file while it is held: our marker plus the
+/// holder pid and acquisition time, so the next acquirer (or an older
+/// version reading the file) can tell who owns it.
+///
+/// `with_session_lock_timeout(dir, wait, f)` bounds the wait for the lock;
+/// [`with_session_lock`] uses a 10 s default.
+const LOCK_MARKER: &str = "screendoc-lock-v2";
+
+/// Per-session in-process gate.
+///
+/// The OS advisory lock is per process (Windows `LockFileEx` locks are owned
+/// by the process, not the thread), so threads of one process are serialized
+/// here: different sessions keep separate gates.
+fn process_gate(dir: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static GATES: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let gates = GATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut m = gates.lock().unwrap_or_else(|e| e.into_inner());
+    m.entry(dir.to_path_buf()).or_default().clone()
+}
+
 pub(crate) fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    // An advisory OS lock on one file: atomic, race-free, and released by
-    // the OS when the process dies (no stale-lock reclaim, no owner-file
-    // protocol). It excludes other screendoc processes, not arbitrary ones.
+    with_session_lock_timeout(dir, std::time::Duration::from_secs(10), f)
+}
+
+/// [`with_session_lock`] with an explicit wait bound.
+pub(crate) fn with_session_lock_timeout<T>(
+    dir: &Path,
+    wait: std::time::Duration,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    // Threads of this process first (the OS lock is per process on Windows).
+    let gate = process_gate(dir);
+    let _in_process = gate.lock().unwrap_or_else(|e| e.into_inner());
+
     let path = dir.join(".session.lock");
     // A directory left by an older (unreleased) layout would block the open.
     if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
         let stale = fs::metadata(&path)
             .and_then(|m| m.modified())
-            .map(|t| t.elapsed().map(|d| d.as_secs() > 300).unwrap_or(false))
+            .map(|t| t.elapsed().map(|d| d.as_secs() > STALE_LOCK_SECS).unwrap_or(false))
             .unwrap_or(false);
         if !stale {
             return Err(CoreError::Other(format!(
@@ -1548,21 +1609,61 @@ pub(crate) fn with_session_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) ->
     #[cfg(not(unix))]
     let file =
         fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let _lock = loop {
-        match sdoc_winacl::try_lock(&file)? {
-            Some(lock) => break lock,
-            None => {
+
+    // Mixed-version guard: a *fresh* lock file that does not carry our marker
+    // may belong to a live v0.5.2-or-older process (its lock was the file's
+    // existence, and it removed it on release). A stale one is reclaimed.
+    if let Ok(content) = fs::read_to_string(&path) {
+        let content = content.trim();
+        let fresh = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().map(|d| d.as_secs() < STALE_LOCK_SECS).unwrap_or(false))
+            .unwrap_or(false);
+        if !content.is_empty() && !content.starts_with(LOCK_MARKER) && fresh {
+            return Err(CoreError::Other(format!(
+                "session {}: an older screendoc may still be writing to it (mixed-version lock); \
+                 wait for it to finish, then retry",
+                dir.display()
+            )));
+        }
+    }
+
+    let deadline = std::time::Instant::now() + wait;
+    let lock = loop {
+        match sdoc_winacl::try_lock(&file) {
+            // An OS failure (e.g. an advisory lock unsupported on this
+            // filesystem) is not "busy" and must not be retried into the
+            // timeout.
+            Ok(Some(lock)) => break lock,
+            Ok(None) => {
                 if std::time::Instant::now() > deadline {
                     return Err(CoreError::Other(format!(
-                        "session {} is locked by another screendoc process; retry shortly",
-                        dir.display()
+                        "session {} is locked by another screendoc process; waited {:?} without \
+                         acquiring it — retry in a moment (the other process is still writing, \
+                         or the store is in use by an older screendoc version)",
+                        dir.display(),
+                        wait
                     )));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            Err(e) => {
+                return Err(CoreError::Other(format!(
+                    "advisory locking failed for session {dir}: {e} — this filesystem may not \
+                     support it; see `screendoc doctor`",
+                    dir = dir.display()
+                )));
+            }
         }
     };
+    // Our marker tells a future (or older) reader who holds the lock.
+    {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let mut f = lock.file();
+        let _ = f.set_len(0);
+        let _ = f.seek(SeekFrom::Start(0));
+        let _ = write!(f, "{LOCK_MARKER} pid={} since={}", std::process::id(), now_unix_ms());
+    }
     f()
 }
 
@@ -1642,6 +1743,85 @@ pub fn cleanup_stale_temp(dir: &Path) {
             let _ = fs::remove_file(entry.path());
         }
     }
+}
+
+/// The stale-lock window: a lock file not touched within it is
+/// reclaimable. A live holder that is *slow* (a huge append) still keeps
+/// the lock — five minutes is far longer than any single operation.
+pub const STALE_LOCK_SECS: u64 = 300;
+
+/// A session whose `.session.lock` carries content from a *foreign* lock
+/// generation (v0.5.2 or older, or hand-planted): a holder we cannot
+/// coordinate with.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ForeignLockHolder {
+    /// The session id.
+    pub session_id: String,
+    /// Whether the file is inside the stale window: an older process
+    /// may still be writing (`true`), or it is reclaimable on the next
+    /// lock acquisition (`false`).
+    pub may_be_active: bool,
+}
+
+/// Scan every session's lock file for foreign-generation content.
+///
+/// Pure observation: it takes no lock and changes nothing. A fresh
+/// foreign file may belong to a live older screendoc process; a stale
+/// one was left by a crash and the next lock acquisition reclaims it.
+pub fn foreign_lock_holders() -> Vec<ForeignLockHolder> {
+    let Ok(metas) = Session::list() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for m in metas {
+        let lock = sessions_dir().join(&m.id).join(".session.lock");
+        let Ok(content) = fs::read_to_string(&lock) else {
+            continue;
+        };
+        let content = content.trim();
+        if content.is_empty() || content.starts_with(LOCK_MARKER) {
+            continue;
+        }
+        let fresh = fs::metadata(&lock)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().map(|d| d.as_secs() < STALE_LOCK_SECS).unwrap_or(false));
+        out.push(ForeignLockHolder { session_id: m.id, may_be_active: fresh });
+    }
+    out
+}
+
+/// Probe whether the store's filesystem actually supports advisory locks
+/// (some network filesystems do not, and the lock would silently stop
+/// protecting the sessions).
+///
+/// Opens a probe file at the store root, takes and releases the lock, and
+/// removes the probe on success. A store that does not exist yet passes
+/// trivially. The raw OS error (e.g. `Operation not supported`) is
+/// returned when locking itself fails.
+pub fn lock_selftest() -> Result<()> {
+    let root = data_root();
+    if fs::symlink_metadata(&root).is_err() {
+        return Ok(());
+    }
+    let probe = root.join(".lock-selftest");
+    let file =
+        fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&probe)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&probe, fs::Permissions::from_mode(0o600));
+    }
+    let lock = match sdoc_winacl::try_lock(&file)? {
+        Some(lock) => lock,
+        None => {
+            return Err(CoreError::Other(
+                "the lock self-test probe is held by another process; retry".into(),
+            ));
+        }
+    };
+    let _ = lock; // released on drop
+    let _ = fs::remove_file(&probe);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2323,6 +2503,232 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(s.raw_capture_path(), fs::Permissions::from_mode(0o600))?;
         }
+        s.remove()?;
+        Ok(())
+    }
+
+    // --- Session lock: cross-process contention and mixed-version guard ---
+
+    /// Re-run of this test binary as a *separate process* for the lock
+    /// contention tests. Selected by `SDOC_LOCK_CHILD`: `hold` (take the
+    /// lock of `SDOC_LOCK_DIR`, keep it `SDOC_LOCK_HOLD_SECS` seconds and
+    /// release normally) or `crash` (abort while holding it, so only the
+    /// OS can release the advisory lock).
+    #[test]
+    fn lock_child_probe() {
+        let mode = match std::env::var_os("SDOC_LOCK_CHILD") {
+            Some(m) => m.to_string_lossy().into_owned(),
+            None => return,
+        };
+        let dir = PathBuf::from(std::env::var("SDOC_LOCK_DIR").unwrap_or_default());
+        let hold_secs: u64 =
+            std::env::var("SDOC_LOCK_HOLD_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+        if mode == "hold" || mode == "crash" {
+            with_session_lock_timeout(&dir, std::time::Duration::from_secs(5), || {
+                std::thread::sleep(std::time::Duration::from_secs(hold_secs));
+                if mode == "crash" {
+                    std::process::abort();
+                }
+                Ok(())
+            })
+            .expect("lock_child_probe: acquire");
+        }
+    }
+
+    fn spawn_lock_child(dir: &Path, mode: &str, hold_secs: u64) -> std::process::Child {
+        let exe = std::env::current_exe().expect("test exe");
+        std::process::Command::new(exe)
+            .args(["session::tests::lock_child_probe", "--exact"])
+            .env("SDOC_LOCK_CHILD", mode)
+            .env("SDOC_LOCK_DIR", dir)
+            .env("SDOC_LOCK_HOLD_SECS", hold_secs.to_string())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn lock child")
+    }
+
+    /// Wait until `holder_pid` is recorded in the lock-file marker, i.e.
+    /// the child actually holds the advisory lock.
+    fn wait_for_lock_holder(dir: &Path, holder_pid: u32, limit: std::time::Duration) {
+        let lock = dir.join(".session.lock");
+        let needle = format!("pid={holder_pid}");
+        let start = std::time::Instant::now();
+        while start.elapsed() < limit {
+            if fs::read_to_string(&lock).is_ok_and(|c| c.contains(&needle)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("lock holder {holder_pid} did not take {lock:?} within {limit:?}");
+    }
+
+    #[test]
+    fn lock_holder_releases_waiter_proceeds() -> Result<()> {
+        let s = Session::create(&test_meta())?;
+        let dir = s.dir().to_path_buf();
+        let mut child = spawn_lock_child(&dir, "hold", 2);
+        wait_for_lock_holder(&dir, child.id(), std::time::Duration::from_secs(10));
+        let start = std::time::Instant::now();
+        with_session_lock_timeout(&dir, std::time::Duration::from_secs(15), || Ok(())).unwrap();
+        assert!(
+            start.elapsed() >= std::time::Duration::from_secs(1),
+            "we were not blocked behind the live holder"
+        );
+        child.wait().expect("child exits");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn crashed_holder_released_by_os() -> Result<()> {
+        let s = Session::create(&test_meta())?;
+        let dir = s.dir().to_path_buf();
+        let mut child = spawn_lock_child(&dir, "crash", 2);
+        wait_for_lock_holder(&dir, child.id(), std::time::Duration::from_secs(10));
+        // The child dies with the lock held; the OS must release it.
+        with_session_lock_timeout(&dir, std::time::Duration::from_secs(15), || Ok(())).unwrap();
+        let status = child.wait().expect("child exits");
+        assert!(!status.success(), "crash probe must not exit normally");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn lock_timeout_is_bounded_and_actionable() -> Result<()> {
+        let s = Session::create(&test_meta())?;
+        let dir = s.dir().to_path_buf();
+        let mut child = spawn_lock_child(&dir, "hold", 3);
+        wait_for_lock_holder(&dir, child.id(), std::time::Duration::from_secs(10));
+        let start = std::time::Instant::now();
+        let err = with_session_lock_timeout(&dir, std::time::Duration::from_millis(300), || Ok(()))
+            .expect_err("the holder keeps the lock, so we must time out");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "wait not bounded");
+        let msg = err.to_string();
+        assert!(msg.contains("locked"), "{msg}");
+        assert!(msg.contains("waited"), "{msg}");
+        child.wait().expect("child exits");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn threads_serialize_same_session() -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        let s = Session::create(&test_meta())?;
+        let dir = s.dir().to_path_buf();
+        let depth = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let (dir, depth, peak) = (dir.clone(), depth.clone(), peak.clone());
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..5 {
+                    with_session_lock(&dir, || {
+                        let d = depth.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(d, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        depth.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .expect("in-process lock");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread joins");
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "two threads were inside at once");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn different_sessions_lock_independently() -> Result<()> {
+        let a = Session::create(&test_meta())?;
+        let b = Session::create(&test_meta())?;
+        let (a_dir, b_dir) = (a.dir().to_path_buf(), b.dir().to_path_buf());
+        let start = std::time::Instant::now();
+        let ha = std::thread::spawn(move || {
+            with_session_lock(&a_dir, || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                Ok(())
+            })
+            .expect("session A lock")
+        });
+        let hb = std::thread::spawn(move || {
+            with_session_lock(&b_dir, || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                Ok(())
+            })
+            .expect("session B lock")
+        });
+        ha.join().expect("thread A joins");
+        hb.join().expect("thread B joins");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(1200),
+            "independent sessions were serialized against each other"
+        );
+        a.remove()?;
+        b.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_version_lock_fails_closed() -> Result<()> {
+        let s = Session::create(&test_meta())?;
+        let lock = s.dir().join(".session.lock");
+        // A v0.5.2-or-older process wrote its own content into the lock
+        // file (pid-ms-thread-id) and never our marker. A fresh such file
+        // may belong to a live older process, so we refuse rather than
+        // silently reclaim it.
+        fs::write(&lock, format!("{}-{}-hook-{}", std::process::id(), now_unix_ms(), s.id()))?;
+        let err = with_session_lock(s.dir(), || Ok(())).expect_err("must refuse");
+        assert!(err.to_string().contains("mixed-version"), "{err}");
+        // And we must not have touched the older process's file.
+        let c = fs::read_to_string(&lock)?;
+        assert!(!c.starts_with(LOCK_MARKER), "replaced a foreign lock file: {c}");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn marker_file_is_rewritten_and_reusable() -> Result<()> {
+        let s = Session::create(&test_meta())?;
+        with_session_lock(s.dir(), || Ok(())).expect("first acquisition");
+        let c = fs::read_to_string(s.dir().join(".session.lock"))?;
+        assert!(c.starts_with(LOCK_MARKER), "{c}");
+        // The lock file persists after release; the next acquisition must
+        // recognize our marker and proceed (no stale-lock race).
+        with_session_lock(s.dir(), || Ok(())).expect("second acquisition");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_lock_holder_scan() -> Result<()> {
+        let s = Session::create(&test_meta())?;
+        let lock = s.dir().join(".session.lock");
+        // Ours or empty: never reported.
+        with_session_lock(s.dir(), || Ok(())).expect("take the lock");
+        assert!(foreign_lock_holders().is_empty(), "our own marker must not be foreign");
+        // A foreign-generation file is reported while fresh…
+        fs::write(&lock, "123-456-hook-abcd")?;
+        let f = foreign_lock_holders();
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].session_id, s.id());
+        assert!(f[0].may_be_active, "a fresh foreign file is active");
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn lock_selftest_passes_on_a_writable_store() -> Result<()> {
+        let s = Session::create(&test_meta())?; // guarantees a store
+        lock_selftest()?;
+        // The probe file must not survive.
+        assert!(!data_root().join(".lock-selftest").exists());
         s.remove()?;
         Ok(())
     }

@@ -6,6 +6,8 @@
 
 /// Session analytics (local-only metrics from stored events).
 pub mod analytics;
+/// Interactive session browser data layer (list, detail, search).
+pub mod browse;
 /// Asciinema 2.x cast-file writing.
 pub mod cast;
 /// Reading asciinema v2/v3 cast files into a unified event list.
@@ -22,6 +24,8 @@ pub mod err;
 pub mod event;
 /// Optional local Git context for recordings.
 pub mod git;
+/// Command success/failure insights, per session or a pair.
+pub mod insights;
 /// Read-only secret preflight for sharing a session.
 pub mod inspect;
 /// Inline marker encoding and byte-stream demultiplexing.
@@ -32,10 +36,16 @@ pub mod redact;
 pub mod schema;
 /// On-disk session layout and lifecycle.
 pub mod session;
+/// Safe Share preparation: staged, redacted, verified share bundles.
+pub mod share;
 /// Process-wide Ctrl-C flag (register-once handler).
 pub mod signal;
 
 pub use analytics::{Analytics, AnalyticsOptions, analyze};
+pub use browse::{
+    ChapterInfo, ListOptions, ListPage, SearchHit, SearchResult, SessionDetail, SessionSummary,
+    SortOrder, list_sessions, parse_lifecycle, parse_mode, search, session_detail,
+};
 pub use cast::CastWriter;
 pub use cast_read::{CastEvent, ParsedCast, parse_cast_size, parse_cast_text};
 pub use compare::{CompareOptions, Comparison, compare};
@@ -44,6 +54,10 @@ pub use encryption::{EncWriter, SessionKey};
 pub use err::{CoreError, Result, is_storage_full};
 pub use event::{ChapterSource, Event, Lifecycle, Meta, Mode, Size};
 pub use git::GitContext;
+pub use insights::{
+    CommandOutcome, CompareInsights, InsightsOptions, LongCommand, RepeatedFailure,
+    SessionInsights, compare_insights, session_insights,
+};
 pub use inspect::{InspectReport, SecretFinding, inspect_session};
 pub use markers::{Marker, MarkerReader, MarkerRecord, merge_markers, shorten};
 pub use redact::{
@@ -53,3 +67,4 @@ pub use redact::{
 };
 pub use schema::{SchemaIssue, validate_session};
 pub use session::{FileRecovery, RecoveryAction, RecoveryReport, Session};
+pub use share::{ShareBundle, prepare_share};

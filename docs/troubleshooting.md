@@ -78,6 +78,37 @@ native shell is used instead).
 - `screendoc validate <id>` shows format issues line by line.
 - Disk full while recording: free space, then `screendoc recover <id>`.
 
+## Session locks
+
+Writers to one session are serialized by an advisory OS lock on
+`.session.lock` in the session directory. It excludes other screendoc
+processes (not arbitrary programs); a crashed holder releases it
+automatically, so a crash never leaves a stale lock.
+
+**`session … is locked by another screendoc process; waited …`** - a live
+process is writing that session (a recording still running, a hook, or an
+older screendoc on the same store). Wait for it to finish and retry. The
+wait is bounded (10 s) and the error says how long it waited.
+
+**`an older screendoc may still be writing to it (mixed-version lock)`** -
+the lock file carries a generation marker; a fresh file without this
+build's marker may belong to a live v0.5.2-or-older process, and this
+build refuses to take its lock rather than risk interleaving. Stop the
+older process (or wait for it to finish) and retry. Do not run two
+screendoc versions against one store concurrently; upgrade every installed
+copy, and stop background hooks/automation, before switching versions.
+
+**`advisory locking failed … this filesystem may not support it`** - the
+store lives on a filesystem where advisory locks do not work (some
+network/remote shares). Concurrent writers are then *not* serialized;
+move the store to local disk (`SCREENDOC_DATA_ROOT`). `screendoc doctor`
+probes locking with a self-test and reports the same failure up front.
+
+**`screendoc doctor` reports `session locks`** - one or more session lock
+files carry an older generation's content. A fresh one means an older
+screendoc may be writing that session right now; an aged one (crash
+leftover) is reclaimed automatically on the next operation.
+
 ## FAQ
 
 **Does it record my whole screen?** No: only the recorded terminal's byte
@@ -98,7 +129,10 @@ command's exit code (useful in CI). The recording itself is still saved.
 **Why is my encrypted session unreadable on another machine?** The key is
 per machine home directory; copy `~/.screendoc/key` too.
 
-**How do I share a recording safely?** `screendoc inspect <id>`, then
+**How do I share a recording safely?** `screendoc share <id> --secret`
+does the whole loop: inspect, stage a copy, redact the copy, re-inspect it,
+and export only if it is clean - writing a manifest that proves the
+original was untouched. Manual route: `screendoc inspect <id>`, then
 redact, then export (Markdown/JSON mask known secrets; the HTML player and
 cast contain the text as recorded). See
 [security-and-privacy.md](security-and-privacy.md).
