@@ -1338,21 +1338,37 @@ impl Session {
             return Ok(self.clone());
         }
         let new_dir = sessions_dir().join(new_id);
-        // Hold the old session's lock across the move: no writer may be
-        // mid-append when its directory changes name.
-        with_session_lock(&self.dir, || {
+        let check = || -> Result<()> {
             if new_dir.exists() {
                 return Err(CoreError::Other(format!(
                     "session `{new_id}` already exists; cannot rename to it"
                 )));
             }
+            Ok(())
+        };
+        // Serialize with writers: no append may be in flight when the
+        // directory changes name.
+        #[cfg(unix)]
+        with_session_lock(&self.dir, || {
+            check()?;
             // Read the metadata *before* the move: the old path is gone.
             let mut meta = self.read_meta()?;
             fs::rename(&self.dir, &new_dir)?;
             meta.id = new_id.to_string();
-            Self::save_meta_in(&new_dir, &meta)?;
-            Ok(())
+            Self::save_meta_in(&new_dir, &meta)
         })?;
+        // Windows cannot rename a directory while the lock file inside is
+        // open, so there the lock guards the checks and the move follows it:
+        // a writer that slips in makes the rename fail cleanly (access
+        // denied), never corrupt the session.
+        #[cfg(not(unix))]
+        {
+            with_session_lock(&self.dir, check)?;
+            let mut meta = self.read_meta()?;
+            fs::rename(&self.dir, &new_dir)?;
+            meta.id = new_id.to_string();
+            Self::save_meta_in(&new_dir, &meta)?;
+        }
         let renamed = Self { id: new_id.to_string(), dir: new_dir, encrypted: self.encrypted };
         if Self::active_id().as_deref() == Some(self.id.as_str()) {
             renamed.set_active()?;
@@ -2996,6 +3012,9 @@ mod tests {
         Ok(())
     }
 
+    /// Redaction computes without the lock (hooks must not block) and
+    /// aborts if an append lands in between; either outcome is safe, and a
+    /// retry after the writer finishes succeeds.
     #[test]
     fn concurrent_append_and_redact_serialize() -> Result<()> {
         let s = Session::create(&test_meta())?;
@@ -3014,17 +3033,27 @@ mod tests {
             }
         });
         let redactor = std::thread::spawn(move || {
+            let mut aborted = 0;
             for _ in 0..3 {
                 let sess = Session::open_dir(&d2).expect("open");
-                crate::redact::redact_session_rules(&sess, &crate::redact::secret_rules())
-                    .expect("redact under contention");
+                match crate::redact::redact_session_rules(&sess, &crate::redact::secret_rules()) {
+                    Ok(_) => {}
+                    // The documented fail-closed abort: an append landed
+                    // between the compute and the commit. Nothing was lost.
+                    Err(e) if e.to_string().contains("changed during redaction") => aborted += 1,
+                    Err(e) => panic!("redact failed unexpectedly: {e}"),
+                }
             }
+            aborted
         });
         writer.join().expect("writer joins");
-        redactor.join().expect("redactor joins");
+        let _aborted = redactor.join().expect("redactor joins");
         // The session is intact: every event still parses.
         let events = Session::open(s.id())?.read_events()?;
         assert_eq!(events.iter().filter(|e| matches!(e, Event::Command { .. })).count(), 10);
+        // With no writer left, the retry always succeeds.
+        let sess = Session::open_dir(&dir)?;
+        crate::redact::redact_session_rules(&sess, &crate::redact::secret_rules())?;
         s.remove()?;
         Ok(())
     }
