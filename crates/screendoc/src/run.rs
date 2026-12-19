@@ -2666,21 +2666,23 @@ fn doctor(json: bool) -> Result<i32> {
         print_check("session locks", true);
     } else {
         print_check("session locks", false);
-        for f in &foreign_locks {
-            if f.may_be_active {
-                println!(
-                    "  {}: an older screendoc (v0.5.2 or earlier) may be writing to it right \
-                     now; wait for it to finish — this build refuses to take that lock",
-                    f.session_id
-                );
-            } else {
-                println!(
-                    "  {}: an older screendoc's lock file is over five minutes old: it is \
-                     either a crash leftover or an idle writer, and the next operation \
-                     reclaims it; stop older screendoc processes before switching versions",
-                    f.session_id
-                );
-            }
+        // Counts, not ids: a lock file's id adds nothing to the advice
+        // (stop older processes), and `--json` carries the per-session
+        // detail for scripts.
+        let live = foreign_locks.iter().filter(|f| f.may_be_active).count();
+        let aged = foreign_locks.len() - live;
+        if live > 0 {
+            println!(
+                "  {live} lock file(s) may belong to a live older screendoc (v0.5.2 or \
+                 earlier): wait for it to finish — this build refuses to take those locks"
+            );
+        }
+        if aged > 0 {
+            println!(
+                "  {aged} older lock file(s) are over five minutes old: crash leftovers or \
+                 idle writers; the next operation reclaims them, so stop older screendoc \
+                 processes before switching versions"
+            );
         }
     }
 
