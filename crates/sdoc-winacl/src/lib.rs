@@ -22,6 +22,60 @@
 /// Whether ACL enforcement is available on this platform.
 pub const SUPPORTED: bool = cfg!(windows);
 
+/// Whether a process with `pid` is currently alive (best effort).
+///
+/// A pid can be reused by another process, so callers treat `true` as
+/// "may be alive" and fail closed. On unsupported platforms, and for the
+/// special pid 0, this returns `true` (unknown means assume alive).
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    proc_impl::process_alive(pid)
+}
+
+#[cfg(unix)]
+mod proc_impl {
+    pub fn process_alive(pid: u32) -> bool {
+        // SAFETY: signal 0 performs existence/permission checks only.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM: the process exists but belongs to another user.
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+#[cfg(windows)]
+mod proc_impl {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    pub fn process_alive(pid: u32) -> bool {
+        // SAFETY: a query-only handle for the given pid; closed below.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        // SAFETY: `h` is a valid handle and `code` is a live u32.
+        let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+        // SAFETY: `h` was opened above and is closed exactly once.
+        unsafe { CloseHandle(h) };
+        ok != 0 && code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod proc_impl {
+    pub fn process_alive(_pid: u32) -> bool {
+        true
+    }
+}
+
 #[cfg(not(windows))]
 mod acl {
     use std::path::Path;

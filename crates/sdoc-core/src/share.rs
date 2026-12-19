@@ -398,6 +398,163 @@ mod tests {
         Ok(())
     }
 
+    /// The staged inventory is exactly what the bundle says it included.
+    #[test]
+    fn manifest_inventory_matches_the_staged_files() -> Result<()> {
+        let s = fixture_session(false);
+        let tmp = tempfile::TempDir::new()?;
+        let b = prepare_share(s.id(), &tmp.path().join("share"), &[])?;
+        let mut on_disk: Vec<String> = fs::read_dir(&b.staged)?
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            // Lock state is not session data (the manifest lists it as excluded).
+            .filter(|n| n != ".session.lock")
+            .collect();
+        on_disk.sort();
+        let mut claimed = b.included.clone();
+        claimed.sort();
+        assert_eq!(on_disk, claimed, "the manifest inventory must match the staged set");
+        let m = b.manifest(&[]);
+        assert_eq!(m["included"].as_array().map(Vec::len), Some(b.included.len()));
+        s.remove().ok();
+        Ok(())
+    }
+
+    /// A failed share leaves the source byte-for-byte unchanged.
+    #[test]
+    fn a_failed_share_never_touches_the_source() -> Result<()> {
+        let s = fixture_session(false);
+        let before = (fs::read(s.events_path())?, fs::read(s.cast_path())?);
+        let tmp = tempfile::TempDir::new()?;
+        // A pre-existing bundle blocks the share.
+        let out = tmp.path().join("share");
+        fs::create_dir_all(out.join(format!("screendoc-share-{}", s.id())))?;
+        assert!(prepare_share(s.id(), &out, &[]).is_err());
+        let after = (fs::read(s.events_path())?, fs::read(s.cast_path())?);
+        assert_eq!(before, after, "a failed share must not modify the source");
+        s.remove().ok();
+        Ok(())
+    }
+
+    /// The bundle of a dead preparation is refused, never reused or
+    /// overwritten: a human decides (no misleading success manifest).
+    #[test]
+    fn an_interrupted_bundle_is_refused_not_reused() -> Result<()> {
+        let s = fixture_session(false);
+        let tmp = tempfile::TempDir::new()?;
+        let out = tmp.path().join("share");
+        let bundle = out.join(format!("screendoc-share-{}", s.id()));
+        fs::create_dir_all(bundle.join("session"))?;
+        let half = bundle.join("session").join("half-copied-cast");
+        fs::write(&half, b"partial")?;
+        let err = prepare_share(s.id(), &out, &[]).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(fs::read(&half)?, b"partial", "interrupted data is left for a human");
+        assert!(!bundle.join("share-manifest.json").exists(), "no success manifest");
+        s.remove().ok();
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_metadata_blocks_the_share() -> Result<()> {
+        let s = fixture_session(false);
+        fs::write(s.dir().join("meta.json"), b"{not json")?;
+        let tmp = tempfile::TempDir::new()?;
+        assert!(prepare_share(s.id(), &tmp.path().join("share"), &[]).is_err());
+        s.remove().ok();
+        Ok(())
+    }
+
+    #[test]
+    fn a_truncated_cast_blocks_the_share() -> Result<()> {
+        let s = fixture_session(false);
+        let text = fs::read_to_string(s.cast_path())?;
+        fs::write(s.cast_path(), &text[..text.len().saturating_sub(3)])?;
+        let tmp = tempfile::TempDir::new()?;
+        let r = prepare_share(s.id(), &tmp.path().join("share"), &[]);
+        match &r {
+            Err(_) => {}
+            Ok(b) => assert!(!b.exportable(), "a truncated cast must never be exportable"),
+        }
+        s.remove().ok();
+        Ok(())
+    }
+
+    /// A write failure (read-only destination) errors out and stages
+    /// nothing; skipped when the tests run as root (root ignores modes).
+    #[test]
+    #[cfg(unix)]
+    fn a_read_only_destination_fails_cleanly() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let s = fixture_session(false);
+        let tmp = tempfile::TempDir::new()?;
+        let out = tmp.path().join("share");
+        fs::create_dir(&out)?;
+        if fs::write(out.join("probe"), b"x").is_err() {
+            return Ok(());
+        }
+        fs::remove_file(out.join("probe"))?;
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o500))?;
+        let r = prepare_share(s.id(), &out, &[]);
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o700))?;
+        if r.is_ok() {
+            return Ok(()); // effective uid bypasses the mode (root)
+        }
+        let err = r.unwrap_err();
+        assert!(err.to_string().contains("denied") || err.to_string().contains("session"), "{err}");
+        assert!(!out.join(format!("screendoc-share-{}", s.id())).exists(), "nothing staged");
+        s.remove().ok();
+        Ok(())
+    }
+
+    /// A secret the policy cannot clear keeps the bundle unexportable:
+    /// the post-inspection, not the optimistic pre-scan, decides.
+    #[test]
+    fn a_remaining_secret_blocks_the_export() -> Result<()> {
+        use crate::redact::secret_rules;
+        let s = fixture_session(false);
+        // hook.rc is copied but not rewritten by redaction, so a secret
+        // planted there survives the staged pass.
+        fs::write(
+            s.dir().join("hook.rc"),
+            "export TOKEN=ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        )?;
+        let tmp = tempfile::TempDir::new()?;
+        let b = prepare_share(s.id(), &tmp.path().join("share"), &secret_rules())?;
+        assert!(b.pre_findings >= 1, "the planted secret is found in the source");
+        assert!(b.post_findings >= 1, "and it is still there after redaction");
+        assert!(!b.exportable(), "a remaining secret must block the export");
+        s.remove().ok();
+        Ok(())
+    }
+
+    /// A derived artifact that text scanning cannot prove safe blocks the
+    /// share (fail closed) instead of being silently omitted.
+    #[test]
+    fn an_unscannable_artifact_blocks_the_share() -> Result<()> {
+        let s = fixture_session(false);
+        let frames = s.dir().join("frames");
+        fs::create_dir_all(&frames)?;
+        fs::write(frames.join("0.png"), b"\x89PNG not really")?;
+        let tmp = tempfile::TempDir::new()?;
+        let err = prepare_share(s.id(), &tmp.path().join("share"), &[]).unwrap_err();
+        assert!(err.to_string().contains("incomplete"), "{err}");
+        s.remove().ok();
+        Ok(())
+    }
+
+    /// The id is one path component: traversal never escapes the output
+    /// directory (and an invalid id is refused outright).
+    #[test]
+    fn a_traversal_id_cannot_escape_the_output() -> Result<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let out = tmp.path().join("share");
+        for id in ["../evil", "..", "a/b", ""] {
+            assert!(prepare_share(id, &out, &[]).is_err(), "id {id:?} must be refused");
+        }
+        assert!(!out.exists() || fs::read_dir(&out)?.next().is_none(), "nothing was created");
+        Ok(())
+    }
+
     #[test]
     #[cfg(unix)]
     fn share_refuses_a_symlinked_artifact() -> Result<()> {

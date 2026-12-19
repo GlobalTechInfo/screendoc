@@ -4,6 +4,47 @@ All notable changes to this project are documented in this file, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-19
+
+### Security
+
+- Mixed-version lock handling is now liveness-aware: a foreign lock file
+  is refused when it is fresh, when its holder pid is still alive, or
+  when no holder can be identified; it is reclaimed only when it is aged
+  *and* the holder is provably gone. The support policy (one version per
+  store, with the recovery procedure) is documented in
+  `docs/release-validation.md`.
+
+### Fixed
+
+- Safe Share refuses a cast that does not parse (truncated or torn): the
+  inspection reports it instead of publishing a partial recording.
+- The browser answers an invalid session id with 400 (never echoing it)
+  instead of 500.
+- `rm`/`rename` serialize with a running writer: they take the session
+  lock before deleting or moving the directory.
+- `render --chapters` no longer encodes an extra full-session video by
+  default; a failed stills pass now fails the export.
+- The cast exporter never replaces an existing cast file (the first
+  unused name wins).
+- Insights: unfinished records get no runtime, `-1` exits are neither
+  failures nor passes in comparisons, and detections are reported (and
+  warned under `--secrets warn`).
+- Search is case-insensitive beyond ASCII; previews are masked before
+  truncation; encrypted sessions withhold preview text in the detail
+  panel too.
+- Share bundles are 0700 on Unix (whatever the umask) and owner-only on
+  Windows.
+- The web player applies `?t=` after loading, keeps its help toggle
+  working from inside the dialog, and reports copy failures with a
+  selectable fallback.
+
+### Changed
+
+- Dependencies: `getrandom` 0.4.3 and `windows-sys` 0.101.0 (the
+  dependabot PRs are superseded); the CodeQL action pins are updated
+  together (they must be the same release).
+
 ## [0.6.0] - 2026-12-19
 
 ### Fixed
@@ -29,17 +70,20 @@ All notable changes to this project are documented in this file, following
 
 ### Known limitation
 
-- Do not run two screendoc versions concurrently against the same store.
-  The guard detects an older process that holds its file-based lock and
-  fails closed, but it is best effort: v0.5.2 creates the lock file
-  before writing its holder token, so a read in that instant sees an
-  empty file, and a lock file older than five minutes is treated as
-  stale even if the older process is still alive. It also cannot detect
-  an older process writing while holding no lock, or vice versa. Use one
-  binary version per store; stop every screendoc process (recordings,
-  hooks, automation), then switch the installed version. Downgrading is
+- Do not run two screendoc versions concurrently against the same store;
+  stop every screendoc process (recordings, hooks, automation), then
+  switch the installed version. The newer build now refuses a foreign
+  lock file when it is fresh, when its holder pid is still alive, or when
+  no holder can be identified, and reclaims it only when it is aged *and*
+  the holder is provably gone. It still cannot detect an older process
+  writing while holding no lock, or vice versa, and the older build does
+  not know the marker; complete mixed-version exclusion is not claimed.
+  A stuck lock is recoverable: with no screendoc process running, delete
+  `.session.lock` files (see docs/release-validation.md). Downgrading is
   data-safe: the store layout is unchanged, and the lock marker is lock
   state, not session data.
+- `remove` and `rename` now take the session lock, so they serialize with
+  a running writer instead of deleting or moving its directory behind it.
 
 ### Added
 

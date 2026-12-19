@@ -45,6 +45,8 @@ ffmpeg is absent). Required checks are never skipped.
 
 CI runners (Linux/macOS/Windows) run the full test suites; they do not
 replace installing and exercising the published artifact on real targets.
+A target that was not exercised is recorded as `NOT TESTED` (never
+implied to pass).
 
 ## Upgrade compatibility (v0.5.2 -> this release)
 
@@ -94,6 +96,34 @@ find "$STORE/sessions" -name .session.lock -delete
 ```
 
 The markers are lock state only; deleting them loses no session data.
+
+## Mixed-version lock policy
+
+Supported rule: **one binary version per store**, with every screendoc
+process (recordings, hooks, automation) stopped before switching
+versions. Complete mixed-version exclusion is *not* claimed.
+
+What each side does:
+
+- Same version: writers serialize on an advisory OS lock plus an
+  in-process gate; the wait is bounded (10 s) with an actionable error.
+- Newer build meeting an older lock file (no generation marker): it
+  refuses when the file is fresh, when the recorded holder pid is still
+  alive, or when no holder can be identified. It reclaims the file only
+  when it is older than five minutes *and* the holder pid is provably
+  gone. A live holder is never reclaimed because of age.
+- Older build meeting a newer marker: v0.5.2 treats the existing file as
+  held while it is fresh and otherwise waits or reclaims after the same
+  five-minute window, so stop all processes before downgrading.
+
+Recovery when a lock is stuck (the error says so): make sure no
+screendoc process is running, then remove the stale lock files and
+retry:
+
+```sh
+STORE="${SCREENDOC_DATA_ROOT:-$HOME/.screendoc}"
+find "$STORE/sessions" -name .session.lock -delete
+```
 
 ## Manual checks per release
 

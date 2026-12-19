@@ -18,7 +18,7 @@ axum = "=0.8.9"
 image = "=0.25.10"
 # Active successor to rusttype (archived upstream): glyph rasterization, pinned.
 ab_glyph = "=0.2.33"
-sdoc-core = { version = "0.6.0", path = "../sdoc-core" }
+sdoc-core = { version = "0.6.1", path = "../sdoc-core" }
 serde_json = "=1.0.157"
 serde = { version = "=1.0.230", features = ["derive"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros"] }

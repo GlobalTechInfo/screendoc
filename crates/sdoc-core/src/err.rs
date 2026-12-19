@@ -15,6 +15,11 @@ pub enum CoreError {
     #[error("session not found: {0}")]
     SessionNotFound(String),
 
+    /// A session id that is not one path component (empty, `.`, `..`, a
+    /// separator, a NUL): refused before it can reach a path.
+    #[error("invalid session id: {0}")]
+    InvalidId(String),
+
     /// No session is currently active.
     #[error("no active session; start one with `screendoc on` or `screendoc record`")]
     NoActiveSession,

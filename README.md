@@ -134,6 +134,9 @@ screendoc render <id> --frames           # per-chapter PNG stills
 screendoc serve <id> --open              # web player at 127.0.0.1:4999
 screendoc play <id>                      # terminal replay
 screendoc search "make"                  # find that build across sessions
+screendoc browse                        # browse every session in a local web UI
+screendoc insights <id>                  # success rates, repeated + long commands
+screendoc share <id> --secret            # Safe Share: inspect, then confirm with --yes
 ```
 
 ## Commands
@@ -144,7 +147,7 @@ screendoc search "make"                  # find that build across sessions
 | `on` / `off` | Ambient shell recording (`on --encrypt`) |
 | `hook-script` | Hook snippet to `eval` for bash/zsh/fish |
 | `chapter` | Manual chapter marker |
-| `render` | `--gif --mp4 --webm --av1 --cast --web --chapters --no-full --frames --idle-limit --speed --fps --gif-fps --out` (`--web` = self-contained HTML) |
+| `render` | `--gif --mp4 --webm --av1 --cast --web --chapters --no-full --frames --idle-limit --speed --fps --gif-fps --out`, or pick one with `--goal gif\|video\|cast\|web\|docs\|chapters\|stills\|all` (`--suggest` recommends one; `--web` = self-contained HTML) |
 | `serve` | Web player: chapter nav, speed, seek, keyboard shortcuts, `.cast` download |
 | `play` | In-terminal replay (`--speed`, `--fast`, `--from`, `--to`) |
 | `import` | Ingest asciinema v2/v3 casts — plain or gzip — as sessions (`--json` machine output) |
@@ -159,10 +162,13 @@ screendoc search "make"                  # find that build across sessions
 | `stats` | Session analytics: commands, failures, exit codes, idle estimate, activity (`--json`) |
 | `export` | Batch-export sessions with naming templates and optional `--watch` |
 | `diff` | Compare two sessions (commands, normalized output, JSON) |
+| `share` | Safe Share: inspect, stage a copy, redact the copy, re-inspect, export only when clean, write a manifest (`--out`, `--secret`, `--rules`, `--yes`, `--json`) |
+| `browse` | Local web UI over the whole store: list, search, filter, detail, scoped player (loopback only; `--lan` is an explicit opt-in) |
+| `insights` | Success rates, repeated failures and long commands for one session or a pair (`--b`, `--json`, `--markdown FILE`, `--top`, `--min-repeats`, `--secrets`) |
+| `validate` | Check a session against the documented [event schema](docs/event-schema.md) |
 
 CI recording: [`examples/ci/`](examples/ci/) records build/test steps and
 uploads a sanitized report (docs: [docs/ci.md](docs/ci.md)).
-| `validate` | Check a session against the documented [event schema](docs/event-schema.md) |
 
 ## Configuration
 

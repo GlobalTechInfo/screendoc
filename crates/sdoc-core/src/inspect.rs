@@ -242,6 +242,7 @@ fn inspect_locked(session: &Session, rules: &[CompiledRule]) -> Result<InspectRe
 
     // raw.cast: the payload of o/i events (as written by redaction).
     let cast_text = session.read_cast_text()?;
+    let mut cast_problem: Option<String> = None;
     for (n, line) in cast_text.lines().enumerate() {
         let trimmed = line.trim();
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
@@ -254,7 +255,17 @@ fn inspect_locked(session: &Session, rules: &[CompiledRule]) -> Result<InspectRe
         } else if !trimmed.is_empty() && !trimmed.starts_with('{') {
             // A malformed line is still text that could hold a secret.
             scan_text(&mut findings, rules, "raw.cast", "unparsed", n + 1, trimmed);
+            cast_problem.get_or_insert_with(|| format!("line {} is malformed", n + 1));
         }
+    }
+    // A cast that does not parse (truncated, torn) cannot be proven safe:
+    // the share must fail closed rather than publish a partial recording.
+    if let Some(problem) = cast_problem {
+        artifacts.push(ArtifactStatus {
+            file: "raw.cast".into(),
+            status: ArtifactStatusKind::Failed,
+            detail: format!("{problem}; the cast may be truncated or torn"),
+        });
     }
 
     // events.jsonl

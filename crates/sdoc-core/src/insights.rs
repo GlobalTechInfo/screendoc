@@ -557,6 +557,36 @@ mod tests {
         b.remove().ok();
     }
 
+    /// The JSON schema is a public contract: its key set must not drift
+    /// silently.
+    #[test]
+    fn the_json_contract_is_stable() {
+        let (s, _) = make_session(&[(0, "ls"), (1, "make")]);
+        let ins = session_insights(&s, &InsightsOptions::default()).unwrap();
+        let j = ins.to_json();
+        let mut keys: Vec<String> = j.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "detections",
+                "duration_ms",
+                "failed",
+                "longest",
+                "outcomes",
+                "repeated_failures",
+                "schema",
+                "session",
+                "succeeded",
+                "success_rate",
+                "total_commands",
+                "unknown",
+            ]
+        );
+        assert_eq!(j["schema"], "screendoc-insights-v1");
+        s.remove().ok();
+    }
+
     #[test]
     fn command_text_is_masked_in_emitted_fields() {
         let secret = "ghp_abcdefghijklmnopqrstuvwx";
