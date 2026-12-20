@@ -68,24 +68,18 @@ mod rename_imp {
             return Ok(());
         }
         let e = std::io::Error::last_os_error();
-        // An old kernel, or a filesystem without RENAME_NOREPLACE: fall
-        // back to check-then-rename. No atomic no-replace exists for a
-        // directory without the syscall, so the check is as strict as it
-        // can be - any entry counts, including a dangling symlink
-        // (`exists()` would miss it and the rename would replace it) -
-        // and the small race is documented in Session::rename.
+        // An old kernel, or a filesystem without RENAME_NOREPLACE: there is
+        // no safe fallback. A check-then-rename can replace a directory
+        // another process just created (it would then overwrite the moved
+        // recording), so refuse rather than risk losing data.
         if matches!(
             e.raw_os_error(),
             Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
         ) {
-            match std::fs::symlink_metadata(to) {
-                Ok(_) => {
-                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
-                }
-                Err(me) if me.kind() == std::io::ErrorKind::NotFound => {}
-                Err(me) => return Err(me),
-            }
-            return std::fs::rename(from, to);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this kernel or filesystem does not support an atomic no-replace rename",
+            ));
         }
         Err(e)
     }
@@ -112,12 +106,13 @@ mod rename_imp {
 mod rename_imp {
     use std::path::Path;
 
-    /// No atomic no-replace primitive: check, then rename (best effort).
-    pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-        if to.exists() {
-            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
-        }
-        std::fs::rename(from, to)
+    /// No atomic no-replace primitive here: refuse rather than risk
+    /// replacing an existing entry.
+    pub fn rename_noreplace(_from: &Path, _to: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this platform has no atomic no-replace rename",
+        ))
     }
 }
 
