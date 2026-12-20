@@ -28,6 +28,20 @@ screendoc on
 screendoc off
 ```
 
+## The full workflow
+
+```sh
+screendoc record --size 120x40 cargo test   # 1. record
+screendoc inspect <id> --secret             # 2. inspect for secrets
+screendoc share <id> --secret              # 3. share safely (confirm with --yes)
+screendoc browse                          # 4. browse the store
+screendoc insights <id> --markdown report.md   # 5. summarize / report
+screendoc report <id> --out report.md      #    (or the fuller report)
+```
+
+Each step only reads the session except `share`, which writes a separate
+verified bundle and never touches the original.
+
 ## Recording modes
 
 | Mode | Command | When to use |
@@ -324,6 +338,60 @@ returns resolved, whitespace collapsed; timestamps are never compared.
  Every printed line passes the secret-masking policy (default `mask`):
  masking is best effort (it cannot detect every secret), `warn` only
  reports, `allow` leaves the text unmasked - review before publishing.
+
+## Tags
+
+```sh
+screendoc tag <id> --add release-0.7 --add incident-42   # add (repeatable)
+screendoc tag <id> --remove incident-42                  # remove one
+screendoc tag <id> --set "project-x,reviewed"            # replace all
+screendoc tag <id> --clear                               # remove all
+screendoc tag <id>                                      # show them
+screendoc list --tag release-0.7                         # filter the list
+```
+
+Tags are lowercase, trimmed, deduplicated, sorted, limited to letters,
+digits and `. _ : -` (at most 64 characters each, 32 per session). They live
+in the session's own `tags.json` - the event log and `meta.json` are never
+rewritten - so older versions of screendoc keep working and simply do not
+show them. The browser shows and filters them too. Tags are *not* copied
+into Safe Share bundles (they can disclose project or incident context).
+
+## Saved views
+
+```sh
+screendoc view save release-check --q error --tag release-0.7 --status finalized \
+    --from 2026-12-01 --to 2026-12-20
+screendoc view list                    # names + their filters (--json too)
+screendoc view show release-check      # one (--json too)
+screendoc view delete release-check
+```
+
+A view is a named filter set - the browse filters (query, tags, status,
+mode, encryption, sort) plus a date range - stored per view in
+`~/.screendoc/views/<name>.json`, local to the store and never sent
+anywhere. Browse reads them: pick one from the "View" menu, or open
+`http://127.0.0.1:4999/?view=release-check`. Names use the tag charset
+(lowercase; letters, digits, `. _ : -`). Dates are UTC (`YYYY-MM-DD`) or
+Unix milliseconds; `--to` with a date includes that whole day.
+
+## Reports
+
+```sh
+screendoc report <id>                         # Markdown to stdout
+screendoc report <id> --b <other>              # A-vs-B comparison
+screendoc report <id> --json                  # stable JSON (screendoc-report-v1)
+screendoc report <id> --notes notes.md        # include (masked) notes
+screendoc report <id> --out report.md --share ./shared
+```
+
+The report composes what the store already knows - metadata, command
+outcomes, repeated failures, long-running commands, chapters and the
+artifact inventory with source digests - into one deterministic document.
+It never includes raw terminal output, and every text field passes the
+secret policy (`--secrets mask|warn|allow`, default `mask`). `--share DIR`
+publishes the report through Safe Share (staged, redacted and
+re-inspected; exit 3 if the checks fail).
 
 ## Insights
 

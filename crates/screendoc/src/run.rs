@@ -16,7 +16,7 @@ use sdoc_record::ambient::{self, OnOptions};
 use sdoc_record::tmux as tmux_rec;
 use sdoc_record::wrapper::{self, WrapperOptions};
 
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, ViewAction};
 use crate::util::{find_in_path, fmt_duration, parse_duration, parse_size};
 
 /// Execute a parsed CLI invocation and return the process exit code.
@@ -71,7 +71,20 @@ pub fn execute(cli: &Cli) -> Result<i32> {
         Command::Import { file, title, json } => import(file, title, *json),
         Command::Serve { id, port, open } => serve(id, *port, *open),
         Command::Stop { session } => stop(session),
-        Command::List { json, csv } => list(*json, *csv),
+        Command::List { json, csv, tag } => list(*json, *csv, tag.as_deref()),
+        Command::Tag { id, add, remove, set, clear, json } => {
+            tag(id, add, remove, set.as_deref(), *clear, *json)
+        }
+        Command::View { action } => view(action),
+        Command::Report { id, b, out, notes, json, share, secrets } => report(
+            id,
+            b.as_deref(),
+            out.as_deref(),
+            notes.as_deref(),
+            *json,
+            share.as_deref(),
+            secrets.as_deref(),
+        ),
         Command::Status { json } => status(*json),
         Command::Rm { id, yes } => remove(id, *yes),
         Command::Rename { from, to } => rename(from, to),
@@ -972,7 +985,7 @@ fn insights_inner(
 /// A command as a Markdown code span that its own content cannot break:
 /// table pipes are escaped and the delimiter is a backtick run longer than
 /// any inside the text (CommonMark), padded when an edge is a backtick.
-fn md_code(text: &str) -> String {
+pub(crate) fn md_code(text: &str) -> String {
     let escaped = text.replace('|', "\\|").replace('\n', " ");
     let mut longest = 0;
     let mut cur = 0;
@@ -2287,14 +2300,7 @@ fn share_inner(
         .map(|a| a.path.strip_prefix(&bundle.bundle_dir).unwrap_or(&a.path).display().to_string())
         .collect();
     let manifest = bundle.manifest(&exports);
-    let mpath = bundle.bundle_dir.join("share-manifest.json");
-    let text = serde_json::to_string_pretty(&manifest)?;
-    std::fs::write(&mpath, &text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&mpath, std::fs::Permissions::from_mode(0o600))?;
-    }
+    let mpath = write_share_manifest(&bundle, &manifest)?;
 
     if json {
         println!(
@@ -2403,8 +2409,271 @@ fn recover(id: Option<&str>, dry_run: bool, force: bool, json: bool) -> Result<i
 }
 
 /// `screendoc list`.
-fn list(json: bool, csv: bool) -> Result<i32> {
-    let metas = Session::list()?;
+fn tag(
+    id: &str,
+    add: &[String],
+    remove: &[String],
+    set: Option<&str>,
+    clear: bool,
+    json: bool,
+) -> Result<i32> {
+    use sdoc_core::tags::{edit_tags, read_tags};
+    let s = Session::open(id)?;
+    let mut add: Vec<String> = add.to_vec();
+    let mut clear = clear;
+    if let Some(set) = set {
+        // --set replaces: start from empty.
+        clear = true;
+        add.extend(set.split(',').map(str::trim).filter(|t| !t.is_empty()).map(str::to_string));
+    }
+    let tags = if add.is_empty() && remove.is_empty() && !clear {
+        read_tags(&s)? // no operation: just show them
+    } else {
+        edit_tags(&s, &add, remove, clear)?
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&tags)?);
+    } else if tags.is_empty() {
+        println!("{}", format!("{id}: no tags").dimmed());
+    } else {
+        println!("{id}: {}", tags.join(" "));
+    }
+    Ok(0)
+}
+
+/// Parse `YYYY-MM-DD` (UTC, whole day) or Unix milliseconds; the flag
+/// says whether it was a plain date.
+fn parse_when(s: &str) -> Result<(u64, bool)> {
+    let s = s.trim();
+    if let Ok(ms) = s.parse::<u64>() {
+        return Ok((ms, false));
+    }
+    let bad = || anyhow::anyhow!("invalid time `{s}` (expected YYYY-MM-DD or Unix milliseconds)");
+    let mut it = s.split('-');
+    let (y, m, d) =
+        (it.next().ok_or_else(bad)?, it.next().ok_or_else(bad)?, it.next().ok_or_else(bad)?);
+    if it.next().is_some() {
+        return Err(bad());
+    }
+    let (y, m, d): (i64, u32, u32) = (
+        y.parse().map_err(|_| bad())?,
+        m.parse().map_err(|_| bad())?,
+        d.parse().map_err(|_| bad())?,
+    );
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return Err(bad());
+    }
+    let days = days_from_civil(y, m, d);
+    if days < 0 {
+        return Err(bad());
+    }
+    Ok((days as u64 * 86_400_000, true))
+}
+
+/// Days since the Unix epoch for a civil date (Howard Hinnant's
+/// algorithm: the inverse of [`civil_from_days`]).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = i64::from(if m > 2 { m - 3 } else { m + 9 });
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Write a bundle's manifest (owner-only) and return its path.
+fn write_share_manifest(
+    bundle: &sdoc_core::share::ShareBundle,
+    manifest: &serde_json::Value,
+) -> Result<std::path::PathBuf> {
+    let mpath = bundle.bundle_dir.join("share-manifest.json");
+    let text = serde_json::to_string_pretty(manifest)?;
+    std::fs::write(&mpath, &text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mpath, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(mpath)
+}
+
+fn report(
+    id: &str,
+    b: Option<&str>,
+    out: Option<&Path>,
+    notes: Option<&Path>,
+    json: bool,
+    share: Option<&Path>,
+    secrets: Option<&str>,
+) -> Result<i32> {
+    match report_inner(id, b, out, notes, json, share, secrets) {
+        Ok(code) => Ok(code),
+        // The documented status for any error (main would map it to 1).
+        Err(e) => {
+            eprintln!("report failed: {e:#}");
+            Ok(2)
+        }
+    }
+}
+
+fn report_inner(
+    id: &str,
+    b: Option<&str>,
+    out: Option<&Path>,
+    notes: Option<&Path>,
+    json: bool,
+    share: Option<&Path>,
+    secrets: Option<&str>,
+) -> Result<i32> {
+    use sdoc_core::redact::SecretPolicy;
+    let policy = match secrets {
+        Some(p) => SecretPolicy::parse(p)?,
+        None => SecretPolicy::Mask,
+    };
+    let notes = match notes {
+        Some(f) => Some(
+            std::fs::read_to_string(f)
+                .with_context(|| format!("failed to read notes file {}", f.display()))?,
+        ),
+        None => None,
+    };
+    let a = Session::open(id)?;
+    let bb = b.map(Session::open).transpose()?;
+    let rep = crate::report::build_report(
+        &a,
+        bb.as_ref(),
+        &crate::report::ReportOptions { secrets: policy, notes },
+    )?;
+    let body = if json { serde_json::to_string_pretty(&rep.json)? } else { rep.markdown.clone() };
+    match out {
+        Some(p) if p != Path::new("-") => {
+            std::fs::write(p, &body).with_context(|| format!("failed to write {}", p.display()))?
+        }
+        _ => print!("{body}"),
+    }
+    if let Some(dir) = share {
+        // Publishing goes through Safe Share: stage, redact, re-inspect.
+        let bundle = sdoc_core::share::prepare_share(id, dir, &sdoc_core::redact::secret_rules())?;
+        if !bundle.exportable() {
+            eprintln!(
+                "report blocked: the staged copy still carries {} finding(s) or an incomplete \
+                 inspection; not published",
+                bundle.post_findings
+            );
+            return Ok(3);
+        }
+        let exp = bundle.bundle_dir.join("exports");
+        std::fs::create_dir_all(&exp)?;
+        let name = if json { "report.json" } else { "report.md" };
+        std::fs::write(exp.join(name), &body)?;
+        let exports = vec![format!("exports/{name}")];
+        let manifest = bundle.manifest(&exports);
+        let mpath = write_share_manifest(&bundle, &manifest)?;
+        println!(
+            "{} report published via Safe Share: {}",
+            "✓".green().bold(),
+            mpath.display().to_string().bold()
+        );
+    }
+    Ok(0)
+}
+
+fn view(action: &ViewAction) -> Result<i32> {
+    use sdoc_core::views::{View, delete_view, list_views, load_view, save_view};
+    match action {
+        ViewAction::Save { name, q, tags, status, mode, encrypted, sort, from, to } => {
+            let from = from.as_deref().map(parse_when).transpose()?;
+            let to = to
+                .as_deref()
+                .map(parse_when)
+                .transpose()?
+                // A plain date for --to includes that whole day.
+                .map(|(ms, date)| if date { ms + 86_400_000 - 1 } else { ms });
+            let v = save_view(View {
+                name: name.clone(),
+                q: q.clone(),
+                tags: tags.clone(),
+                status: status.as_deref().map(sdoc_core::browse::parse_lifecycle).transpose()?,
+                mode: mode.as_deref().map(sdoc_core::browse::parse_mode).transpose()?,
+                encrypted: *encrypted,
+                oldest_first: sort.as_deref() == Some("oldest"),
+                from_unix_ms: from.map(|(ms, _)| ms),
+                to_unix_ms: to,
+                created_unix_ms: 0,
+                updated_unix_ms: 0,
+            })?;
+            println!("{} saved view {}", "✓".green().bold(), v.name.bold());
+        }
+        ViewAction::List { json } => {
+            let views = list_views()?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&views)?);
+            } else if views.is_empty() {
+                println!("{}", "no saved views.".dimmed());
+            } else {
+                for v in &views {
+                    println!("{}  {}", v.name.bold(), describe_view(v).dimmed());
+                }
+            }
+        }
+        ViewAction::Show { name, json } => {
+            let v = load_view(name)?.ok_or_else(|| anyhow::anyhow!("no saved view `{name}`"))?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!("{}  {}", v.name.bold(), describe_view(&v));
+            }
+        }
+        ViewAction::Delete { name } => {
+            if delete_view(name)? {
+                println!("{} deleted view {}", "✓".green().bold(), name.bold());
+            } else {
+                println!("{}", format!("no saved view `{name}`").dimmed());
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn describe_view(v: &sdoc_core::views::View) -> String {
+    let mut parts = Vec::new();
+    if let Some(q) = &v.q {
+        parts.push(format!("q={q:?}"));
+    }
+    if !v.tags.is_empty() {
+        parts.push(format!("tags={}", v.tags.join(",")));
+    }
+    if let Some(st) = &v.status {
+        parts.push(format!("status={st}"));
+    }
+    if let Some(m) = &v.mode {
+        parts.push(format!("mode={m:?}").to_lowercase());
+    }
+    if let Some(e) = v.encrypted {
+        parts.push(format!("encrypted={e}"));
+    }
+    if v.oldest_first {
+        parts.push("sort=oldest".into());
+    }
+    if let Some(f) = v.from_unix_ms {
+        parts.push(format!("from={}", fmt_started(f)));
+    }
+    if let Some(t) = v.to_unix_ms {
+        parts.push(format!("to={}", fmt_started(t)));
+    }
+    if parts.is_empty() { "(all sessions)".into() } else { parts.join(" ") }
+}
+
+fn list(json: bool, csv: bool, tag: Option<&str>) -> Result<i32> {
+    let mut metas = Session::list()?;
+    if let Some(tag) = tag {
+        let want = sdoc_core::tags::normalize_tag(tag)?;
+        metas.retain(|m| {
+            sdoc_core::tags::tags_in_dir(&sdoc_core::session::sessions_dir().join(&m.id))
+                .contains(&want)
+        });
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&metas)?);
         return Ok(0);
@@ -2767,7 +3036,7 @@ fn mode_str(m: Mode) -> &'static str {
 }
 
 /// Format a Unix-millis timestamp as a short local date-time.
-fn fmt_started(ms: u64) -> String {
+pub(crate) fn fmt_started(ms: u64) -> String {
     let secs = ms / 1000;
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;

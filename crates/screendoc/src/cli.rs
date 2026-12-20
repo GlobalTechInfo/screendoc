@@ -333,6 +333,30 @@ pub enum Command {
         /// Print as CSV (id, started, duration_ms, commands, mode, title, encrypted).
         #[arg(long)]
         csv: bool,
+        /// Only sessions carrying this tag.
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+    },
+
+    /// Add, remove, replace or clear a session's tags (prints them).
+    Tag {
+        /// The session id.
+        id: String,
+        /// Add a tag (repeatable).
+        #[arg(long = "add", value_name = "TAG")]
+        add: Vec<String>,
+        /// Remove a tag (repeatable).
+        #[arg(long = "remove", value_name = "TAG")]
+        remove: Vec<String>,
+        /// Replace every tag with this comma-separated list.
+        #[arg(long, value_name = "TAGS")]
+        set: Option<String>,
+        /// Remove every tag.
+        #[arg(long)]
+        clear: bool,
+        /// Print as a JSON array.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show the active session.
@@ -499,6 +523,36 @@ pub enum Command {
         markdown: Option<PathBuf>,
     },
 
+    /// Build a reusable investigation report (Markdown or JSON).
+    ///
+    /// Composes metadata, insights, chapters and artifacts into one
+    /// deterministic, masked document; optionally publishes it through
+    /// Safe Share. Exit codes: 0 = written, 2 = error, 3 = share checks
+    /// failed.
+    Report {
+        /// The session to report on.
+        id: String,
+        /// A second session: an A-vs-B comparison report.
+        #[arg(long)]
+        b: Option<String>,
+        /// Where to write (default stdout; `-` too).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// A notes file to include (masked).
+        #[arg(long)]
+        notes: Option<PathBuf>,
+        /// Emit the stable JSON form instead of Markdown.
+        #[arg(long)]
+        json: bool,
+        /// Also publish the report through Safe Share into this directory.
+        #[arg(long, value_name = "DIR")]
+        share: Option<PathBuf>,
+        /// Secret policy for the emitted text (`mask` (default), `warn`,
+        /// `allow`).
+        #[arg(long, value_name = "POLICY")]
+        secrets: Option<String>,
+    },
+
     /// Check dependencies and the screendoc environment.
     Doctor {
         /// Print as JSON.
@@ -573,6 +627,13 @@ pub enum Command {
         action: ConfigAction,
     },
 
+    /// Save, list, show or delete reusable session filter views.
+    View {
+        /// The view subcommand.
+        #[command(subcommand)]
+        action: ViewAction,
+    },
+
     /// Emit shell completion scripts.
     Completions {
         /// Target shell.
@@ -582,6 +643,61 @@ pub enum Command {
 }
 
 /// `screendoc config` subcommands.
+/// The view subcommand.
+#[derive(Debug, Subcommand)]
+pub enum ViewAction {
+    /// Save (or replace) a view from filters (the browse filters plus a
+    /// date range).
+    Save {
+        /// The view name (lowercase; letters, digits and `. _ : -`).
+        name: String,
+        /// Case-insensitive substring over id/title/group/shell/repo.
+        #[arg(long)]
+        q: Option<String>,
+        /// Require this tag (repeatable).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// One lifecycle state (`recording`, `finalized`, …).
+        #[arg(long)]
+        status: Option<String>,
+        /// One recording mode (`wrapper`, `tmux`, `journal`).
+        #[arg(long)]
+        mode: Option<String>,
+        /// Encrypted (`true`) or plaintext (`false`) sessions.
+        #[arg(long)]
+        encrypted: Option<bool>,
+        /// `newest` (default) or `oldest`.
+        #[arg(long)]
+        sort: Option<String>,
+        /// Started at or after this time: `YYYY-MM-DD` (UTC) or Unix ms.
+        #[arg(long)]
+        from: Option<String>,
+        /// Started at or before this time: a date includes that whole day.
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// List the saved views.
+    List {
+        /// Print as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one saved view.
+    Show {
+        /// The view name.
+        name: String,
+        /// Print as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete one saved view.
+    Delete {
+        /// The view name.
+        name: String,
+    },
+}
+
+/// The config subcommand.
 #[derive(Debug, Subcommand)]
 pub enum ConfigAction {
     /// Print the effective configuration (file values over defaults).

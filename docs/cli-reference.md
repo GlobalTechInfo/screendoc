@@ -3,7 +3,7 @@ Do not edit by hand: run `UPDATE_CLI_REF=1 cargo test -p screendoc --test cli_re
 
 # CLI reference
 
-screendoc 0.6.1
+screendoc 0.7.0
 
 Every command and option, generated from the parser itself. Configuration is documented in [configuration.md](configuration.md); the stored format in [event-schema.md](event-schema.md).
 
@@ -299,6 +299,7 @@ Options and arguments:
 - `--csv`: Print as CSV (id, started, duration_ms, commands, mode, title, encrypted) (default: `false`)
 - `-h, --help`: Print help
 - `--json`: Print as JSON (default: `false`)
+- `--tag <TAG>`: Only sessions carrying this tag
 
 ### `screendoc off`
 
@@ -462,6 +463,25 @@ Options and arguments:
 - `--web`: Produce a self-contained shareable web player (.html) (default: `false`)
 - `--webm`: Produce a WebM (VP9) (default: `false`)
 
+### `screendoc report`
+
+Build a reusable investigation report (Markdown or JSON)
+
+```
+Usage: screendoc report [OPTIONS] <ID>
+```
+
+Options and arguments:
+
+- `--b <B>`: A second session: an A-vs-B comparison report
+- `-h, --help`: Print help (see more with '--help')
+- `<ID>`: The session to report on
+- `--json`: Emit the stable JSON form instead of Markdown (default: `false`)
+- `--notes <NOTES>`: A notes file to include (masked)
+- `--out <OUT>`: Where to write (default stdout; `-` too)
+- `--secrets <POLICY>`: Secret policy for the emitted text (`mask` (default), `warn`, `allow`)
+- `--share <DIR>`: Also publish the report through Safe Share into this directory
+
 ### `screendoc rm`
 
 Remove a session and all its files
@@ -566,6 +586,24 @@ Options and arguments:
 - `-h, --help`: Print help
 - `--session <SESSION>`: Session id (default: active session)
 
+### `screendoc tag`
+
+Add, remove, replace or clear a session's tags (prints them)
+
+```
+Usage: screendoc tag [OPTIONS] <ID>
+```
+
+Options and arguments:
+
+- `--add <TAG>`: Add a tag (repeatable)
+- `--clear`: Remove every tag (default: `false`)
+- `-h, --help`: Print help
+- `<ID>`: The session id
+- `--json`: Print as a JSON array (default: `false`)
+- `--remove <TAG>`: Remove a tag (repeatable)
+- `--set <TAGS>`: Replace every tag with this comma-separated list
+
 ### `screendoc validate`
 
 Validate a session's stored files against the documented schema
@@ -579,4 +617,89 @@ Options and arguments:
 - `-h, --help`: Print help (see more with '--help')
 - `<ID>`: The session id
 - `--json`: Print a machine-readable report (default: `false`)
+
+### `screendoc view`
+
+Save, list, show or delete reusable session filter views
+
+```
+Usage: screendoc view <COMMAND>
+```
+
+Options and arguments:
+
+- `-h, --help`: Print help
+
+#### `screendoc view delete`
+
+Delete one saved view
+
+```
+Usage: screendoc view delete <NAME>
+```
+
+Options and arguments:
+
+- `-h, --help`: Print help
+- `<NAME>`: The view name
+
+#### `screendoc view help`
+
+Print this message or the help of the given subcommand(s)
+
+```
+Usage: screendoc view help [COMMAND]...
+```
+
+Options and arguments:
+
+- `<COMMAND>`: Print help for the subcommand(s)
+
+#### `screendoc view list`
+
+List the saved views
+
+```
+Usage: screendoc view list [OPTIONS]
+```
+
+Options and arguments:
+
+- `-h, --help`: Print help
+- `--json`: Print as JSON (default: `false`)
+
+#### `screendoc view save`
+
+Save (or replace) a view from filters (the browse filters plus a date range)
+
+```
+Usage: screendoc view save [OPTIONS] <NAME>
+```
+
+Options and arguments:
+
+- `--encrypted <ENCRYPTED>`: Encrypted (`true`) or plaintext (`false`) sessions [values: true, false]
+- `--from <FROM>`: Started at or after this time: `YYYY-MM-DD` (UTC) or Unix ms
+- `-h, --help`: Print help
+- `--mode <MODE>`: One recording mode (`wrapper`, `tmux`, `journal`)
+- `<NAME>`: The view name (lowercase; letters, digits and `. _ : -`)
+- `--q <Q>`: Case-insensitive substring over id/title/group/shell/repo
+- `--sort <SORT>`: `newest` (default) or `oldest`
+- `--status <STATUS>`: One lifecycle state (`recording`, `finalized`, …)
+- `--tag <TAG>`: Require this tag (repeatable)
+- `--to <TO>`: Started at or before this time: a date includes that whole day
+
+#### `screendoc view show`
+
+Show one saved view
+
+```
+Usage: screendoc view show [OPTIONS] <NAME>
+```
+
+Options and arguments:
+
+- `-h, --help`: Print help
+- `--json`: Print as JSON (default: `false`)
+- `<NAME>`: The view name
 

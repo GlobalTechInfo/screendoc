@@ -75,6 +75,7 @@ impl ShareBundle {
             "excluded": [
                 "the encryption key (never included)",
                 "frames/ (derived images; redaction deletes them)",
+                "tags.json (user labels; they can disclose project or incident context)",
                 "recovery backups and redaction journals",
                 "lock files and scratch files"
             ],

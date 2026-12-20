@@ -65,6 +65,9 @@ pub async fn browse_server(opts: &BrowseOptions) -> Result<Browser> {
         .route("/api/sessions", get(list_handler))
         .route("/api/sessions/{id}", get(detail_handler))
         .route("/api/search", get(search_handler))
+        // Saved views are written by the CLI; the read-only browser only
+        // reads them (no new write API).
+        .route("/api/views", get(views_handler))
         // Scoped player: one session at a time, data endpoints under it.
         .route("/player/{id}", get(player_page))
         .route("/player/{id}/cast", get(player_cast))
@@ -97,6 +100,9 @@ struct ListQuery {
     mode: Option<String>,
     encrypted: Option<String>,
     sort: Option<String>,
+    tag: Option<String>,
+    from: Option<u64>,
+    to: Option<u64>,
     page: Option<u32>,
     page_size: Option<u32>,
 }
@@ -112,6 +118,9 @@ async fn list_handler(Query(p): Query<ListQuery>) -> Response {
         q: p.q,
         page: p.page.unwrap_or(1),
         page_size: p.page_size.unwrap_or(browse::DEFAULT_PAGE_SIZE),
+        tag: p.tag,
+        from_unix_ms: p.from,
+        to_unix_ms: p.to,
         ..Default::default()
     };
     // Filter values are validated: a bad value is a 400, never a drop.
@@ -144,6 +153,13 @@ async fn list_handler(Query(p): Query<ListQuery>) -> Response {
     }
     match browse::list_sessions(&opts) {
         Ok(page) => Json(page).into_response(),
+        Err(e) => internal(&e.to_string()),
+    }
+}
+
+async fn views_handler() -> Response {
+    match sdoc_core::views::list_views() {
+        Ok(v) => Json(v).into_response(),
         Err(e) => internal(&e.to_string()),
     }
 }

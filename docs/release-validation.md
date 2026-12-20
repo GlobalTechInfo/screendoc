@@ -125,6 +125,23 @@ STORE="${SCREENDOC_DATA_ROOT:-$HOME/.screendoc}"
 find "$STORE/sessions" -name .session.lock -delete
 ```
 
+## Performance baselines (v0.7)
+
+`scripts/perf-check.sh` builds a large store (120 small sessions plus a
+20k-record journal and an encrypted one) and measures each workload with
+wall time and peak RSS, then enforces budgets. Baselines recorded on a
+development sandbox:
+
+- list (121 sessions, JSON): 0.00-0.01 s, 13 MiB
+- search (all sessions): 0.02 s, 16 MiB
+- insights (20k-record journal): 0.02 s, 17 MiB
+- insights (encrypted journal): 0.02 s, 17 MiB
+- diff (pair): 0.02 s, 17 MiB
+
+The budgets are 3-5 s wall and 400 MiB peak RSS: deliberately loose
+(shared runners are noisy) but real. No index is added - nothing measured
+is near a budget, so no measurement justifies one.
+
 ## Manual checks per release
 
 - [ ] Install with the documented method for each platform; confirm

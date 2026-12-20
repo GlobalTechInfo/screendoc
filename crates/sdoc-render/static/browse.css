@@ -61,6 +61,12 @@ td .id { font-family: var(--mono); font-size: 12px; color: var(--dim); display: 
 .hint { color: var(--dim); font-size: 12px; }
 
 /* Narrow screens: stack the detail under the list, let the table scroll. */
+.tag {
+  display: inline-block; margin: 2px 4px 0 0; padding: 0 6px;
+  font-size: 11px; border-radius: 8px; color: var(--accent);
+  border: 1px solid var(--border);
+}
+
 /* Copy feedback in the detail actions: success fades, failure offers the
    command in a selectable field. */
 .copy-note { list-style: none; font-size: 12px; color: var(--dim); }

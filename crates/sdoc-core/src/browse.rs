@@ -41,6 +41,8 @@ pub struct SessionSummary {
     pub shell: Option<String>,
     /// The Git repository name, when captured (sanitized, not a path).
     pub git_repo: Option<String>,
+    /// User tags (sorted; see [`crate::tags`]).
+    pub tags: Vec<String>,
 }
 
 impl SessionSummary {
@@ -61,6 +63,7 @@ impl SessionSummary {
             state: m.state(),
             shell: m.shell.clone(),
             git_repo: m.git.as_ref().map(|g| g.repo.clone()),
+            tags: crate::tags::tags_in_dir(&dir),
         })
     }
 }
@@ -88,6 +91,12 @@ pub struct ListOptions {
     pub encrypted: Option<bool>,
     /// Restrict to one lifecycle state.
     pub status: Option<Lifecycle>,
+    /// Restrict to sessions carrying this tag.
+    pub tag: Option<String>,
+    /// Restrict to sessions started at or after this instant (Unix ms).
+    pub from_unix_ms: Option<u64>,
+    /// Restrict to sessions started at or before this instant (Unix ms).
+    pub to_unix_ms: Option<u64>,
     /// Newest-first (default) or oldest-first.
     pub sort: SortOrder,
     /// 1-based page index.
@@ -138,6 +147,16 @@ pub fn list_sessions(opts: &ListOptions) -> Result<ListPage> {
     }
     if let Some(status) = opts.status {
         rows.retain(|s| s.state == status);
+    }
+    if let Some(tag) = &opts.tag {
+        let want = crate::tags::normalize_tag(tag)?;
+        rows.retain(|s| s.tags.contains(&want));
+    }
+    if let Some(f) = opts.from_unix_ms {
+        rows.retain(|s| s.started_unix_ms >= f);
+    }
+    if let Some(t) = opts.to_unix_ms {
+        rows.retain(|s| s.started_unix_ms <= t);
     }
     if let Some(needle) = &needle {
         rows.retain(|s| {

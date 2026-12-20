@@ -52,6 +52,7 @@ share one rasterization/ffmpeg pass; text exporters work from the view.
 | `raw.cast` | cast writer, redact | yes |
 | `frames/` | stills renderer | derived images |
 | `hook.rc`, `hook.cmd` | wrapper | no |
+| `tags.json` | `tag` command (under the session lock) | user labels only; never shared |
 
 ## Security boundaries
 
@@ -90,6 +91,49 @@ canonical description is [event-schema.md](event-schema.md), with fixtures
 in `crates/sdoc-core/tests/fixtures/`. Additive changes keep the version and
 must remain readable by old code (unknown fields/events tolerated).
 `screendoc validate <id>` checks a session against it.
+
+## v0.7 capability audit (SDOC-070-AUDIT-001)
+
+Each v0.7 proposal was checked against what already ships: it is either a
+composition of existing pieces or a confirmed gap. No interface is added
+twice.
+
+- **Session tags (SDOC-070-ORG-001)** - gap: `Meta.group` is a single
+  recorder-set group that no filter can select; there is no user-managed,
+  multi-valued label. Decision: add `Meta.tags` (optional, additive,
+  ignored by older versions) with `screendoc tag`, `list --tag`, a browse
+  filter and explicit Safe Share stripping. The event log is never
+  rewritten; `meta.json` is written under the session lock. Migration:
+  none (old sessions read as empty; older binaries ignore the field).
+- **Saved views (SDOC-070-INV-001)** - gap: browse's filters
+  (query/status/mode/encryption/sort) exist but are not persisted. A view
+  is exactly such a filter set plus a name and tag selection. Decision:
+  store named views in the store root (`views.json`), read-only exposure
+  in browse (`?view=`), no new write API. No session data is duplicated.
+- **Reports (SDOC-070-REPORT-001)** - existing: `render --md` (a
+  per-session guide), `insights --markdown` (an issue report), `diff`,
+  `share`. Gap: no single reproducible report combining metadata,
+  insights, chapters, artifact references and user notes under one
+  deterministic, masked document. Decision: a `report` command composing
+  those facts (not a new exporter), with Safe Share staging to publish.
+- **Automation (SDOC-070-AUTO-001)** - existing: `--json` on list,
+  search, import, prune, inspect, recover, stats, diff, insights, share and
+  export; `examples/ci/`. Gap: exit codes live only in each command's help,
+  and no example uploads only Safe Share output. Decision: document the
+  contracts and extend the example; no schema changes.
+- **Performance (SDOC-070-PERF-001)** - existing: `scripts/perf-check.sh`.
+  Gap: it does not measure the large-store workloads (many sessions, large
+  journals) or peak RSS. Decision: extend the script and record baselines
+  before optimizing; no index is added while no measurement justifies one.
+- **Docs (SDOC-070-DOC-001)** - gap: the README, guide, architecture and CI
+  docs do not cover the v0.7 commands; this section is the storage map.
+
+Schema impact: `Meta.tags` is the only persistent addition - optional,
+defaulted, and ignored by older readers - so `EVENT_SCHEMA_VERSION` does
+not change. Downgrade: an older binary reads and records the session
+normally and simply does not show or filter tags; an older tag-unaware
+rewrite of `meta.json` would drop the field, which is documented and
+acceptable.
 
 ## Build, test and release workflows
 

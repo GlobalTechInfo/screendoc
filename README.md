@@ -152,6 +152,9 @@ screendoc share <id> --secret            # Safe Share: inspect, then confirm wit
 | `play` | In-terminal replay (`--speed`, `--fast`, `--from`, `--to`) |
 | `import` | Ingest asciinema v2/v3 casts — plain or gzip — as sessions (`--json` machine output) |
 | `search` | Case-insensitive search over command text **and** captured output |
+| `tag` | Add / remove / replace / clear a session's tags (`list --tag` filters) |
+| `view` | Save / list / show / delete reusable filter views (`save`, `list`, `show`, `delete`; opened in browse with `?view=name`) |
+| `report` | Reusable investigation report for one session or a pair (`--b`, `--json`, `--notes`, `--out`, `--share DIR` publishes it via Safe Share) |
 | `redact` | Mask secrets in place: ad-hoc regex, `--secret` (built-in credential detectors), `--rules FILE` (ANSI-segment-aware, irreversible, `--json` summary) |
 | `list` / `status` / `rm` / `rename` / `prune` | Lifecycle & retention (`--older-than`, `--keep`, `--all`, `--json`, `list --csv`) |
 | `config` | `show` / `get` / `set` the user config file |

@@ -26,6 +26,34 @@ Each `label=command` runs through `bash -lc`. The script writes:
 The script exits `1` when any step failed (steps after a failure still
 run), so the CI job reflects the real outcome while the report is kept.
 
+With `--share` it also publishes a Safe Share bundle per step under
+`artifacts/share/` (redacted, re-inspected, with a manifest) - upload
+**only that directory**: the step logs and the report directory carry
+recorded text that has not passed the Safe Share checks.
+
+## Exit codes and machine output
+
+Every command that CI scripts drive documents its codes in `--help`; the
+short version:
+
+- `share` - `0` bundle ready, `1` redaction confirmation pending (review
+  the findings, re-run with `--yes`), `2` preparation/export error, `3`
+  post-redaction checks failed (nothing is published).
+- `report` - `0` written, `2` error, `3` the Safe Share publication was
+  blocked.
+- `insights` - `0` report written, `2` error.
+- `render` - `0` artifacts written, `1` error (an unknown `--goal` is
+  refused with the valid names). `--suggest` only prints.
+- `browse` - runs until Ctrl-C (`0`); a bind failure is an error (`1`).
+- `tag` / `view` - `0` done, `1` an error (invalid value, unknown view).
+
+Machine-readable output: `list --json`, `status --json`, `search --json`,
+`stats --json`, `diff --json`, `insights --json`, `report --json`,
+`share --json`, `export --json`, `recover --json`, `inspect --json`,
+`import --json`, `prune --json`, and `view list/show --json`. The insights,
+report and share schemas carry a `schema` field; they are versioned and
+additive.
+
 ## GitHub Actions
 
 See [`examples/ci/github-actions.yml`](https://github.com/GlobalTechInfo/screendoc/blob/main/examples/ci/github-actions.yml):

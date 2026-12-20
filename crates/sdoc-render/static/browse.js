@@ -11,7 +11,7 @@ let detailId = null;
 let listGen = 0;   // a superseded list response must not touch the DOM
 let detailGen = 0; // ...nor a superseded detail response
 
-const state = { q: "", status: "", mode: "", encrypted: "", sort: "newest" };
+const state = { q: "", status: "", mode: "", encrypted: "", sort: "newest", tag: "", from: "", to: "" };
 
 function esc(s) {
   const d = document.createElement("i");
@@ -54,6 +54,9 @@ async function load() {
   if (state.status) p.set("status", state.status);
   if (state.mode) p.set("mode", state.mode);
   if (state.encrypted) p.set("encrypted", state.encrypted);
+  if (state.tag) p.set("tag", state.tag);
+  if (state.from) p.set("from", state.from);
+  if (state.to) p.set("to", state.to);
   let data;
   try {
     const res = await fetch("/api/sessions?" + p.toString());
@@ -84,7 +87,8 @@ function renderRows() {
     tr.setAttribute("aria-label", "session " + (r.title || r.id));
     const st = document.createElement("td");
     st.innerHTML = "<strong>" + esc(r.title || "(untitled)") + "</strong>" +
-      '<span class="id">' + esc(r.id) + "</span>";
+      '<span class="id">' + esc(r.id) + "</span>" +
+      (r.tags || []).map((t) => '<span class="tag">' + esc(t) + "</span>").join("");
     const td2 = document.createElement("td");
     td2.textContent = fmtTime(r.started_unix_ms);
     const td3 = document.createElement("td");
@@ -182,6 +186,7 @@ async function openDetail(id) {
   add("status", s.state);
   add("shell", s.shell);
   add("repo", s.git_repo);
+  add("tags", (s.tags || []).join(" "));
   add("group", s.group);
   add("encrypted", s.encrypted ? "yes" : "no");
 
@@ -277,6 +282,50 @@ $("q").addEventListener("input", () => {
       load();
     });
   });
+// Saved views (written by the CLI; this page only reads and applies them).
+function applyView(v) {
+  state.q = v.q || ""; $("q").value = state.q;
+  state.status = v.status || ""; $("status").value = state.status;
+  state.mode = v.mode || ""; $("mode").value = state.mode;
+  state.encrypted = v.encrypted == null ? "" : String(v.encrypted);
+  $("encrypted").value = state.encrypted;
+  state.sort = v.oldest_first ? "oldest" : "newest"; $("sort").value = state.sort;
+  state.tag = (v.tags && v.tags[0]) || ""; $("tag").value = state.tag;
+  state.from = v.from_unix_ms == null ? "" : String(v.from_unix_ms);
+  state.to = v.to_unix_ms == null ? "" : String(v.to_unix_ms);
+  page = 1;
+  load();
+}
+async function loadViews() {
+  try {
+    const res = await fetch("/api/views");
+    if (!res.ok) return;
+    const views = await res.json();
+    const sel = $("view");
+    for (const v of views) {
+      const o = document.createElement("option");
+      o.value = v.name;
+      o.textContent = v.name;
+      sel.appendChild(o);
+    }
+    sel.addEventListener("change", () => {
+      const v = views.find((x) => x.name === sel.value);
+      if (v) applyView(v);
+    });
+    const wanted = new URLSearchParams(location.search).get("view");
+    const v = wanted && views.find((x) => x.name === wanted);
+    if (v) { sel.value = wanted; applyView(v); }
+  } catch (_) {
+    // The views are optional: the plain filters keep working.
+  }
+}
+loadViews();
+
+let tagDeb = 0;
+$("tag").addEventListener("input", () => {
+  clearTimeout(tagDeb);
+  tagDeb = setTimeout(() => { state.tag = $("tag").value.trim(); page = 1; load(); }, 200);
+});
 $("prev").addEventListener("click", () => { if (page > 1) { page--; load(); } });
 $("next").addEventListener("click", () => { page++; load(); });
 

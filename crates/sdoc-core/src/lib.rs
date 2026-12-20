@@ -41,6 +41,10 @@ pub mod share;
 /// Process-wide Ctrl-C flag (register-once handler).
 pub mod signal;
 
+pub mod tags;
+
+pub mod views;
+
 pub use analytics::{Analytics, AnalyticsOptions, analyze};
 pub use browse::{
     ChapterInfo, ListOptions, ListPage, SearchHit, SearchResult, SessionDetail, SessionSummary,

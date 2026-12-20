@@ -12,6 +12,7 @@
 #   DIR/summary.json      machine-readable export summary
 #
 # Exporter flags (passed through to `screendoc export`):
+#   --share  publish only Safe Share bundles (upload that directory only)
 #   --html   also export the self-contained HTML player
 #   --json   also export the structured JSON
 #
@@ -22,9 +23,11 @@ set -u
 
 out="."
 extra=()
+share=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) out=$2; shift 2 ;;
+    --share) share=1; shift ;;
     --html) extra+=(--web); shift ;;
     --json) extra+=(--export-json); shift ;;
     --) shift; break ;;
@@ -84,6 +87,19 @@ fi
 
 echo "report:  $out/report"
 echo "summary: $out/summary.json"
+
+# The Safe Share copy: the only output a workflow may upload (the logs and
+# the report may carry recorded text; the bundle is redacted and verified).
+if [ "$share" = 1 ] && [ ${#ids[@]} -gt 0 ]; then
+  mkdir -p "$out/share"
+  for id in "${ids[@]}"; do
+    screendoc share "$id" --out "$out/share" --yes >> "$out/share.err" 2>&1 || {
+      echo "share failed for $id (see $out/share.err)" >&2
+      failed=1
+    }
+  done
+  echo "share:   $out/share  (upload only this directory)"
+fi
 if [ "$failed" -ne 0 ]; then
   echo "failed: ${failed_steps[*]:-export}" >&2
   exit 1

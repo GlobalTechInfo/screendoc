@@ -30,6 +30,7 @@ echo "synthesized $(du -h "$CAST" | cut -f1) cast: 9000 events + 60 resizes (~30
 
 HOME_ISOLATE=$(mktemp -d "$WORK/home-XXXXXX")
 export HOME="$HOME_ISOLATE"
+STORE="$HOME/.screendoc"
 
 # --- import ---
 start=$EPOCHREALTIME
@@ -58,8 +59,81 @@ EOF
 )
 echo "peak rss: ${RSS:-?} KB"
 
-# --- budgets (loose but real) ---
+# --- large-store workloads: many sessions + large journals ---------------
+# Each measurement runs in its own python process (ru_maxrss of children is
+# per process, so a fresh one gives this command's peak RSS).
 FAIL=0
+LAST_KB=""
+LAST_S=""
+measure() { # measure NAME -- cmd...
+  local name=$1; shift
+  local out
+  out=$(python3 - "$@" <<'PY'
+import resource, subprocess, sys, time
+t = time.monotonic()
+r = subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+dt = time.monotonic() - t
+print(f"{dt:.2f} {resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss} {r.returncode}")
+PY
+)
+  LAST_S=$(echo "$out" | cut -d' ' -f1)
+  LAST_KB=$(echo "$out" | cut -d' ' -f2)
+  local rc
+  rc=$(echo "$out" | cut -d' ' -f3)
+  # ru_maxrss is KiB on Linux, bytes on macOS: normalize to KiB.
+  [ "$(uname -s)" = Darwin ] && LAST_KB=$((LAST_KB / 1024))
+  echo "$name: ${LAST_S}s  $((LAST_KB / 1024)) MB  (rc $rc)"
+  # Commands with a "result" exit code (diff: 1 = differences) set
+  # MEASURE_MAX_RC for that call.
+  [ "$rc" -le "${MEASURE_MAX_RC:-0}" ] || { echo "FAIL: $name exited $rc"; FAIL=1; }
+}
+
+budget() { # budget NAME MAX_SECONDS MAX_RSS_KB
+  awk -v s="$LAST_S" -v m="$2" 'BEGIN { exit !(s <= m) }' ||
+    { echo "FAIL: $1 took ${LAST_S}s > ${2}s"; FAIL=1; }
+  [ "$LAST_KB" -le "$3" ] ||
+    { echo "FAIL: $1 peak RSS ${LAST_KB}KB > ${3}KB"; FAIL=1; }
+}
+
+# Many small sessions: the list/browse store scan.
+SMALL="$WORK/small.cast"
+printf '{"version":2,"width":40,"height":8}\n[0.0,"o","hello"]\n' > "$SMALL"
+N=120
+for i in $(seq 1 "$N"); do
+  "$BIN" import "$SMALL" >/dev/null 2>&1 || { echo "FAIL import $i"; FAIL=1; break; }
+done
+COUNT=$(ls "$STORE/sessions" | wc -l | tr -d ' ')
+echo "store: $COUNT sessions"
+
+# One large journal: thousands of output records and hundreds of commands.
+"$BIN" record --size 100x30 bash -lc 'seq 1 20000; for i in $(seq 1 300); do echo cmd $i; done' \
+  >/dev/null 2>&1 || { echo "FAIL record big"; FAIL=1; }
+BIGID=$(ls -t "$STORE/sessions" | head -n1)
+OTHER=$(ls -t "$STORE/sessions" | sed -n 2p)
+BIGSIZE=$(du -sh "$STORE/sessions/$BIGID" 2>/dev/null | cut -f1)
+echo "large session: $BIGID ($BIGSIZE)"
+
+# Each workload separately. The list scan also serves browse pagination
+# (the browser's data path is sdoc-core's list_sessions over the same store).
+measure "list ($COUNT sessions, json)" "$BIN" list --json
+budget "list" 3 419430
+measure "search (all sessions)" "$BIN" search cmd
+budget "search" 5 419430
+measure "insights (large journal)" "$BIN" insights "$BIGID" --json
+budget "insights" 3 419430
+# An encrypted journal must not be faster by skipping decryption.
+"$BIN" record --size 100x30 --encrypt bash -lc 'seq 1 5000' >/dev/null 2>&1 \
+  || { echo "FAIL record encrypted"; FAIL=1; }
+ENCID=$(ls -t "$STORE/sessions" | head -n1)
+measure "insights (encrypted journal)" "$BIN" insights "$ENCID" --json
+budget "insights (encrypted journal)" 3 419430
+
+MEASURE_MAX_RC=1 # diff exits 1 when they differ: that is the result
+measure "diff (pair)" "$BIN" diff "$BIGID" "$OTHER" --json
+MEASURE_MAX_RC=0
+budget "diff" 5 419430
+
+# --- budgets (loose, measured baselines; see docs/release-validation.md) ---
 if [ -n "${RSS:-}" ]; then
   [ "$RSS" -gt 419430 ] && { echo "FAIL: peak RSS ${RSS}KB > 419430KB (400MB)"; FAIL=1; }
 fi
