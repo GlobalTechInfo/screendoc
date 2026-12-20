@@ -2380,6 +2380,43 @@ fn insights_guided_render_and_share_roundtrip() {
         0
     );
     let _ = std::fs::remove_dir_all(&out2);
+
+    // Tags, views and the report command.
+    assert_eq!(run_cli(&["screendoc", "tag", &id_a, "--add", "Release-1", "--json"]), 0);
+    assert_eq!(run_cli(&["screendoc", "tag", &id_a]), 0);
+    assert_eq!(run_cli(&["screendoc", "list", "--tag", "release-1"]), 0);
+    assert_eq!(
+        run_cli(&[
+            "screendoc",
+            "view",
+            "save",
+            "e2e-view",
+            "--tag",
+            "release-1",
+            "--from",
+            "2020-01-01",
+            "--to",
+            "2100-01-01"
+        ]),
+        0
+    );
+    assert_eq!(run_cli(&["screendoc", "view", "list", "--json"]), 0);
+    assert_eq!(run_cli(&["screendoc", "view", "show", "e2e-view"]), 0);
+    assert_eq!(run_cli(&["screendoc", "view", "delete", "e2e-view"]), 0);
+    let rep = std::env::temp_dir().join(format!("report-{}-{id_a}.md", std::process::id()));
+    assert_eq!(
+        run_cli(&["screendoc", "report", &id_a, "--b", &id_b, "--out", rep.to_str().unwrap()]),
+        0
+    );
+    assert!(
+        std::fs::read_to_string(&rep).expect("report written").contains("# Investigation report")
+    );
+    let _ = std::fs::remove_file(&rep);
+    let rep_share =
+        std::env::temp_dir().join(format!("report-share-{}-{id_a}", std::process::id()));
+    assert_eq!(run_cli(&["screendoc", "report", &id_a, "--share", rep_share.to_str().unwrap()]), 0);
+    assert!(rep_share.join(format!("screendoc-share-{id_a}")).join("exports/report.md").exists());
+    let _ = std::fs::remove_dir_all(&rep_share);
 }
 
 /// Run `import --json` and return the printed session id.

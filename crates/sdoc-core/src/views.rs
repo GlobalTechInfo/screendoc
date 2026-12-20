@@ -3,7 +3,7 @@
 //! A view is a named filter set over sessions - the browse filters plus a
 //! date range - kept local to the store in `<store>/views/<name>.json`.
 //! One file per view means concurrent saves of different views never
-//! conflict, and a save is atomic ([`crate::session::write_private_file`]).
+//! conflict, and a save is atomic (`write_private_file`).
 //! Views hold no session data and are never sent anywhere.
 
 use std::path::PathBuf;

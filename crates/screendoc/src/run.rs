@@ -3065,7 +3065,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{civil_from_days, extract_excerpt, fmt_started, md_code, replay_event};
+    use super::{civil_from_days, extract_excerpt, fmt_started, md_code, parse_when, replay_event};
 
     #[test]
     fn markdown_code_spans_cannot_be_broken_by_their_content() {
@@ -3094,6 +3094,20 @@ mod tests {
         assert_eq!(civil_from_days(47_540), (2100, 2, 28));
         assert_eq!(civil_from_days(47_541), (2100, 3, 1));
         assert_eq!(civil_from_days(-135_080), (1600, 3, 1));
+    }
+
+    #[test]
+    fn civil_dates_invert_and_times_parse() {
+        use super::days_from_civil;
+        for days in [0i64, 59, 11_016, 47_540, -135_080] {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(days_from_civil(y, m, d), days, "{y}-{m}-{d}");
+        }
+        assert_eq!(parse_when("86400000").unwrap(), (86_400_000, false));
+        let (ms, date) = parse_when("1970-01-02").unwrap();
+        assert!(date && ms == 86_400_000);
+        assert!(parse_when("not-a-date").is_err());
+        assert!(parse_when("1970-13-01").is_err());
     }
 
     #[test]
