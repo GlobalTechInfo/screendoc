@@ -21,4 +21,8 @@ for ex in 01-record-render 02-chapters-redact 03-web-serve 04-encrypt 05-markdow
 done
 
 echo
+echo "== ci-record selftest =="
+"./examples/ci/selftest.sh" "$BIN"
+
+echo
 echo "all examples OK"

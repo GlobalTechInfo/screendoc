@@ -11,7 +11,7 @@ let detailId = null;
 let listGen = 0;   // a superseded list response must not touch the DOM
 let detailGen = 0; // ...nor a superseded detail response
 
-const state = { q: "", status: "", mode: "", encrypted: "", sort: "newest" };
+const state = { q: "", status: "", mode: "", encrypted: "", sort: "newest", tag: "", from: "", to: "" };
 
 function esc(s) {
   const d = document.createElement("i");
@@ -54,6 +54,9 @@ async function load() {
   if (state.status) p.set("status", state.status);
   if (state.mode) p.set("mode", state.mode);
   if (state.encrypted) p.set("encrypted", state.encrypted);
+  if (state.tag) p.set("tag", state.tag);
+  if (state.from) p.set("from", state.from);
+  if (state.to) p.set("to", state.to);
   let data;
   try {
     const res = await fetch("/api/sessions?" + p.toString());
@@ -75,7 +78,7 @@ async function load() {
 
 function renderRows() {
   const tb = $("rows");
-  tb.innerHTML = "";
+  tb.replaceChildren();
   rows.forEach((r, i) => {
     const tr = document.createElement("tr");
     tr.dataset.index = i;
@@ -83,8 +86,25 @@ function renderRows() {
     tr.setAttribute("role", "row");
     tr.setAttribute("aria-label", "session " + (r.title || r.id));
     const st = document.createElement("td");
-    st.innerHTML = "<strong>" + esc(r.title || "(untitled)") + "</strong>" +
-      '<span class="id">' + esc(r.id) + "</span>";
+    const strong = document.createElement("strong");
+    strong.textContent = r.title || "(untitled)";
+    const idSpan = document.createElement("span");
+    idSpan.className = "id";
+    idSpan.textContent = r.id;
+    st.append(strong, idSpan);
+    for (const t of r.tags || []) {
+      const tag = document.createElement("span");
+      tag.className = "tag";
+      tag.textContent = t;
+      st.append(tag);
+    }
+    if (r.tags_error) {
+      const warn = document.createElement("span");
+      warn.className = "tag";
+      warn.textContent = "⚠ tags";
+      warn.title = r.tags_error;
+      st.append(warn);
+    }
     const td2 = document.createElement("td");
     td2.textContent = fmtTime(r.started_unix_ms);
     const td3 = document.createElement("td");
@@ -146,7 +166,7 @@ async function openDetail(id) {
   const gen = ++detailGen;
   const d = $("detail");
   const clearDetail = () => {
-    for (const el of ["d-meta", "d-chapters", "d-commands", "d-actions"]) $(el).innerHTML = "";
+    for (const el of ["d-meta", "d-chapters", "d-commands", "d-actions"]) $(el).replaceChildren();
   };
   let data;
   try {
@@ -166,7 +186,7 @@ async function openDetail(id) {
   const s = data.summary;
   $("d-title").textContent = s.title || s.id;
   const meta = $("d-meta");
-  meta.innerHTML = "";
+  meta.replaceChildren();
   const add = (k, v) => {
     if (v == null || v === "") return;
     const dt = document.createElement("dt");
@@ -182,11 +202,12 @@ async function openDetail(id) {
   add("status", s.state);
   add("shell", s.shell);
   add("repo", s.git_repo);
+  add("tags", (s.tags || []).join(" "));
   add("group", s.group);
   add("encrypted", s.encrypted ? "yes" : "no");
 
   const ch = $("d-chapters");
-  ch.innerHTML = "";
+  ch.replaceChildren();
   if (data.chapters.length === 0) {
     const li = document.createElement("li");
     li.className = "dim";
@@ -200,7 +221,7 @@ async function openDetail(id) {
   });
 
   const cmd = $("d-commands");
-  cmd.innerHTML = "";
+  cmd.replaceChildren();
   if (data.commands_preview.length === 0) {
     const li = document.createElement("li");
     li.className = "dim";
@@ -214,7 +235,7 @@ async function openDetail(id) {
   });
 
   const acts = $("d-actions");
-  acts.innerHTML = "";
+  acts.replaceChildren();
   const mk = (label, fn) => {
     const li = document.createElement("li");
     const b = document.createElement("button");
@@ -277,6 +298,68 @@ $("q").addEventListener("input", () => {
       load();
     });
   });
+// Saved views (written by the CLI; this page only reads and applies them).
+function applyView(v) {
+  state.q = v.q || ""; $("q").value = state.q;
+  state.status = v.status || ""; $("status").value = state.status;
+  state.mode = v.mode || ""; $("mode").value = state.mode;
+  state.encrypted = v.encrypted == null ? "" : String(v.encrypted);
+  $("encrypted").value = state.encrypted;
+  state.sort = v.oldest_first ? "oldest" : "newest"; $("sort").value = state.sort;
+  state.tag = (v.tags || []).join(","); $("tag").value = state.tag;
+  state.from = v.from_unix_ms == null ? "" : String(v.from_unix_ms);
+  state.to = v.to_unix_ms == null ? "" : String(v.to_unix_ms);
+  page = 1;
+  load();
+}
+async function loadViews() {
+  try {
+    const res = await fetch("/api/views");
+    if (!res.ok) return;
+    const listed = await res.json();
+    const views = listed.views || [];
+    const problems = listed.problems || [];
+    const sel = $("view");
+    for (const v of views) {
+      const o = document.createElement("option");
+      o.value = v.name;
+      o.textContent = v.name;
+      sel.appendChild(o);
+    }
+    // A damaged view is visible, not just logged: it is not silently gone.
+    for (const p of problems) {
+      const o = document.createElement("option");
+      o.disabled = true;
+      o.textContent = "⚠ " + p.split(":")[0].replace(/\.json$/, "");
+      o.title = p;
+      sel.appendChild(o);
+    }
+    sel.addEventListener("change", () => {
+      const v = views.find((x) => x.name === sel.value);
+      // "none" clears what the view set instead of leaving it behind.
+      applyView(v || {});
+    });
+    const wanted = new URLSearchParams(location.search).get("view");
+    const v = wanted && views.find((x) => x.name === wanted);
+    if (v) {
+      sel.value = wanted;
+      applyView(v);
+    } else if (wanted && problems.some((p) => p.startsWith(wanted + ".json"))) {
+      // Its filters were NOT applied: say so instead of showing the
+      // ordinary listing as if the view had matched nothing.
+      $("count").textContent = "view “" + wanted + "” could not be loaded (see the ⚠ entry)";
+    }
+  } catch (_) {
+    // The views are optional: the plain filters keep working.
+  }
+}
+loadViews();
+
+let tagDeb = 0;
+$("tag").addEventListener("input", () => {
+  clearTimeout(tagDeb);
+  tagDeb = setTimeout(() => { state.tag = $("tag").value.trim(); page = 1; load(); }, 200);
+});
 $("prev").addEventListener("click", () => { if (page > 1) { page--; load(); } });
 $("next").addEventListener("click", () => { page++; load(); });
 

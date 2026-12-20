@@ -41,6 +41,10 @@ pub struct SessionSummary {
     pub shell: Option<String>,
     /// The Git repository name, when captured (sanitized, not a path).
     pub git_repo: Option<String>,
+    /// User tags (sorted; see [`crate::tags`]).
+    pub tags: Vec<String>,
+    /// Why the tags could not be read, when that is the case.
+    pub tags_error: Option<String>,
 }
 
 impl SessionSummary {
@@ -50,6 +54,10 @@ impl SessionSummary {
     pub fn from_meta(id: &str, m: &Meta) -> Result<Self> {
         let dir = sessions_dir().join(id);
         let encrypted = dir.join(crate::encryption::ENCRYPTED_SIDECAR).exists();
+        let (tags, tags_error) = match crate::tags::read_tags_in(&dir) {
+            Ok(t) => (t, None),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        };
         Ok(Self {
             id: m.id.clone(),
             title: m.title.clone(),
@@ -61,6 +69,8 @@ impl SessionSummary {
             state: m.state(),
             shell: m.shell.clone(),
             git_repo: m.git.as_ref().map(|g| g.repo.clone()),
+            tags,
+            tags_error,
         })
     }
 }
@@ -88,6 +98,12 @@ pub struct ListOptions {
     pub encrypted: Option<bool>,
     /// Restrict to one lifecycle state.
     pub status: Option<Lifecycle>,
+    /// Restrict to sessions carrying every one of these tags.
+    pub tags: Vec<String>,
+    /// Restrict to sessions started at or after this instant (Unix ms).
+    pub from_unix_ms: Option<u64>,
+    /// Restrict to sessions started at or before this instant (Unix ms).
+    pub to_unix_ms: Option<u64>,
     /// Newest-first (default) or oldest-first.
     pub sort: SortOrder,
     /// 1-based page index.
@@ -138,6 +154,19 @@ pub fn list_sessions(opts: &ListOptions) -> Result<ListPage> {
     }
     if let Some(status) = opts.status {
         rows.retain(|s| s.state == status);
+    }
+    if !opts.tags.is_empty() {
+        let want =
+            opts.tags.iter().map(|t| crate::tags::normalize_tag(t)).collect::<Result<Vec<_>>>()?;
+        // A row whose tags could not be read is kept: it cannot be proven
+        // not to match, and it must stay visible with its warning.
+        rows.retain(|s| s.tags_error.is_some() || want.iter().all(|t| s.tags.contains(t)));
+    }
+    if let Some(f) = opts.from_unix_ms {
+        rows.retain(|s| s.started_unix_ms >= f);
+    }
+    if let Some(t) = opts.to_unix_ms {
+        rows.retain(|s| s.started_unix_ms <= t);
     }
     if let Some(needle) = &needle {
         rows.retain(|s| {

@@ -2380,6 +2380,53 @@ fn insights_guided_render_and_share_roundtrip() {
         0
     );
     let _ = std::fs::remove_dir_all(&out2);
+
+    // Tags, views and the report command.
+    // A unique view name, deleted even if an assertion below fails: the
+    // suite runs against the real store, so nothing may be left behind.
+    struct ViewGuard(String);
+    impl Drop for ViewGuard {
+        fn drop(&mut self) {
+            let _ = sdoc_core::views::delete_view(&self.0);
+        }
+    }
+    let view_name = format!("e2e-view-{}", std::process::id());
+    let _view = ViewGuard(view_name.clone());
+    assert_eq!(run_cli(&["screendoc", "tag", &id_a, "--add", "Release-1", "--json"]), 0);
+    assert_eq!(run_cli(&["screendoc", "tag", &id_a]), 0);
+    assert_eq!(run_cli(&["screendoc", "list", "--tag", "release-1"]), 0);
+    assert_eq!(
+        run_cli(&[
+            "screendoc",
+            "view",
+            "save",
+            &view_name,
+            "--tag",
+            "release-1",
+            "--from",
+            "2020-01-01",
+            "--to",
+            "2100-01-01"
+        ]),
+        0
+    );
+    assert_eq!(run_cli(&["screendoc", "view", "list", "--json"]), 0);
+    assert_eq!(run_cli(&["screendoc", "view", "show", &view_name]), 0);
+    assert_eq!(run_cli(&["screendoc", "view", "delete", &view_name]), 0);
+    let rep = std::env::temp_dir().join(format!("report-{}-{id_a}.md", std::process::id()));
+    assert_eq!(
+        run_cli(&["screendoc", "report", &id_a, "--b", &id_b, "--out", rep.to_str().unwrap()]),
+        0
+    );
+    assert!(
+        std::fs::read_to_string(&rep).expect("report written").contains("# Investigation report")
+    );
+    let _ = std::fs::remove_file(&rep);
+    let rep_share =
+        std::env::temp_dir().join(format!("report-share-{}-{id_a}", std::process::id()));
+    assert_eq!(run_cli(&["screendoc", "report", &id_a, "--share", rep_share.to_str().unwrap()]), 0);
+    assert!(rep_share.join(format!("screendoc-share-{id_a}")).join("exports/report.md").exists());
+    let _ = std::fs::remove_dir_all(&rep_share);
 }
 
 /// Run `import --json` and return the printed session id.

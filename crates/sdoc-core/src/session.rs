@@ -1301,6 +1301,12 @@ impl Session {
         result
     }
 
+    /// Run `f` while holding this session's lock, so every read inside it
+    /// sees one consistent snapshot (a writer waits meanwhile).
+    pub fn with_lock<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        with_session_lock(&self.dir, f)
+    }
+
     /// Delete the session and all its files.
     ///
     /// Takes the session lock first, so no writer is mid-append while the

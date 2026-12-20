@@ -10,6 +10,8 @@ pub mod ansi;
 pub mod batch;
 /// CLI argument parsing.
 pub mod cli;
+/// Investigation reports (composed from metadata, insights and artifacts).
+pub mod report;
 /// Subcommand handlers.
 pub mod run;
 /// Small shared helpers (PATH lookup, size parsing, formatting).
