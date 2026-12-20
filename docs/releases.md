@@ -75,7 +75,7 @@ configured). Download what you want
 to verify and check it:
 
 ```sh
-REL=https://github.com/GlobalTechInfo/screendoc/releases/download/v0.6.0
+REL=https://github.com/GlobalTechInfo/screendoc/releases/download/v0.6.1
 ARTIFACT=screendoc-x86_64-unknown-linux-gnu.tar.gz   # any published asset
 curl -fsSLO "$REL/SHA256SUMS"
 curl -fsSLO "$REL/$ARTIFACT"

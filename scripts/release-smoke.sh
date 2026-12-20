@@ -61,6 +61,29 @@ if [ -n "$ID" ]; then
   check "export markdown" "$BIN" render "$ID" --md --out "$TMPD/out"
   check "export json" "$BIN" render "$ID" --export-json --out "$TMPD/out"
   check "export web" "$BIN" render "$ID" --web --out "$TMPD/out"
+  check "render goal cast" "$BIN" render "$ID" --goal cast --out "$TMPD/out"
+  check "render suggest" "$BIN" render "$ID" --suggest
+  check "insights" "$BIN" insights "$ID"
+  check "insights json" "$BIN" insights "$ID" --json
+  check "insights markdown" "$BIN" insights "$ID" --markdown "$TMPD/insights.md"
+  check "share" "$BIN" share "$ID" --out "$TMPD/share" --yes
+  if [ -f "$TMPD/share/screendoc-share-$ID/share-manifest.json" ]; then
+    ok "share manifest" "written"
+  else
+    bad "share manifest" "missing"
+  fi
+  # browse serves until interrupted: require it to come up loopback-only,
+  # then stop it.
+  "$BIN" browse --port 0 > "$TMPD/browse.log" 2>&1 &
+  BROWSER_PID=$!
+  for _ in $(seq 1 25); do grep -q "127\.0\.0\.1" "$TMPD/browse.log" 2>/dev/null && break; sleep 0.2; done
+  if grep -q "127\.0\.0\.1" "$TMPD/browse.log" && ! grep -q "0\.0\.0\.0" "$TMPD/browse.log"; then
+    ok "browse (loopback)" ""
+  else
+    bad "browse" "did not come up loopback-only: $(cat "$TMPD/browse.log" 2>/dev/null)"
+  fi
+  kill -TERM "$BROWSER_PID" 2>/dev/null || true
+  wait "$BROWSER_PID" 2>/dev/null || true
   check "recover (no-op)" "$BIN" recover "$ID"
 else
   bad "session created" "no session in the isolated store"

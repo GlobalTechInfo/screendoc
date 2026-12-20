@@ -101,7 +101,13 @@ struct ListQuery {
     page_size: Option<u32>,
 }
 
+/// The longest accepted free-text query (bounded request size).
+const MAX_Q: usize = 200;
+
 async fn list_handler(Query(p): Query<ListQuery>) -> Response {
+    if p.q.as_deref().is_some_and(|q| q.chars().count() > MAX_Q) {
+        return bad_request(format!("the q filter is longer than {MAX_Q} characters"));
+    }
     let mut opts = ListOptions {
         q: p.q,
         page: p.page.unwrap_or(1),
@@ -184,6 +190,9 @@ async fn search_handler(Query(p): Query<SearchParams>) -> Response {
     let Some(q) = p.q.filter(|q| !q.is_empty()) else {
         return bad_request("search requires ?q=".to_string());
     };
+    if q.chars().count() > MAX_Q {
+        return bad_request(format!("search q is longer than {MAX_Q} characters"));
+    }
     let max = p.limit.unwrap_or(100).min(500);
     let res = match search(&q, None) {
         Ok(r) => r,
@@ -545,6 +554,76 @@ mod tests {
     fn path_segments_are_encoded() {
         assert_eq!(encode_path_segment("plain-id_1.2~x"), "plain-id_1.2~x");
         assert_eq!(encode_path_segment("a#b?c\"d e"), "a%23b%3Fc%22d%20e");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hostile_paths_and_oversized_requests_are_rejected() {
+        let server = browse_server(&BrowseOptions { port: 0, lan: false }).await.expect("bind");
+        let addr = server.addr;
+        // Encoded traversal in the session id: refused by id validation.
+        for path in [
+            "/api/sessions/..%2F..%2Fetc%2Fpasswd",
+            "/api/sessions/%2E%2E",
+            "/player/..%2F..%2Fetc%2Fpasswd",
+        ] {
+            let res = get(addr, path);
+            assert!(
+                res.contains("404") || res.contains("400"),
+                "{path}: {}",
+                &res[..res.len().min(80)]
+            );
+        }
+        // Static path traversal: the assets are embedded, never read from disk.
+        let res = get(addr, "/xterm.js/../../Cargo.toml");
+        assert!(res.contains("404"), "{}", &res[..res.len().min(80)]);
+        // Oversized free-text queries are a bounded client error.
+        let long = "a".repeat(MAX_Q + 1);
+        let res = get(addr, &format!("/api/sessions?q={long}"));
+        assert!(res.contains("400"), "{}", &res[..res.len().min(80)]);
+        let res = get(addr, &format!("/api/search?q={long}"));
+        assert!(res.contains("400"), "{}", &res[..res.len().min(80)]);
+        // Malformed numeric / enum filters are client errors, not crashes.
+        for path in [
+            "/api/sessions?page=notanumber",
+            "/api/sessions?sort=sideways",
+            "/api/sessions?encrypted=perhaps",
+        ] {
+            let res = get(addr, path);
+            assert!(res.contains("400"), "{path}: {}", &res[..res.len().min(80)]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recorded_html_payloads_are_served_as_inert_data() {
+        let meta = new_meta(Some("<script>alert(1)</script>"));
+        let session = Session::create(&meta).expect("create");
+        session
+            .append_event(&Event::Command {
+                at_ms: 1,
+                seq: 1,
+                exit_code: 0,
+                command: "<img src=x onerror=alert(1)>".into(),
+            })
+            .expect("cmd");
+        let server = browse_server(&BrowseOptions { port: 0, lan: false }).await.expect("bind");
+        let addr = server.addr;
+        let id = session.id().to_string();
+        // Every API response carrying recorded text is JSON (inert), never HTML.
+        for path in [format!("/api/sessions/{id}"), "/api/sessions".to_string()] {
+            let res = get(addr, &path);
+            let head = &res[..res.len().min(400)];
+            assert!(
+                head.to_ascii_lowercase().contains("content-type: application/json"),
+                "{path}: {head}"
+            );
+        }
+        // The player page is HTML, but the id it embeds is percent-encoded:
+        // no recorded text (and no quote from an id) is interpolated raw.
+        let page = get(addr, &format!("/player/{}", encode_path_segment(&id)));
+        assert!(page.contains("200"));
+        let injected = get(addr, &format!("/player/{}", encode_path_segment("<script>x</script>")));
+        assert!(!injected.contains("<script>x</script>"), "the id must never be raw HTML");
+        session.remove().ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

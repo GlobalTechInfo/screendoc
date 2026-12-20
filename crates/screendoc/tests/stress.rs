@@ -216,23 +216,41 @@ fn permission_error_is_reported_then_repaired() {
     s.remove().unwrap();
 }
 
-/// A stale lock from a dead process is reclaimed instead of blocking.
+/// A stale lock is reclaimed only when its holder is provably dead; an
+/// unidentifiable one fails closed instead.
 #[cfg(unix)]
 #[test]
 fn stale_lock_is_reclaimed() {
     let _g = lock();
     let s = Session::create(&test_meta()).expect("create");
     let lockfile = s.dir().join(".session.lock");
+    let age = |f: &std::path::Path| {
+        assert!(
+            Command::new("touch")
+                // -t is portable (GNU and BSD); a 2020 timestamp is definitely stale.
+                .args(["-t", "202001010000", f.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+
+    // No pid to check: liveness is unknown, so age alone must not reclaim.
     std::fs::write(&lockfile, b"dead-process-lock").unwrap();
-    // Age it past the staleness window.
-    assert!(
-        Command::new("touch")
-            // -t is portable (GNU and BSD); a 2020 timestamp is definitely stale.
-            .args(["-t", "202001010000", lockfile.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success()
+    age(&lockfile);
+    assert_ne!(
+        code(&["redact", s.id(), "--secret", "--yes"]),
+        0,
+        "an unidentifiable lock fails closed"
     );
+    std::fs::remove_file(&lockfile).unwrap();
+
+    // A dead holder's lock is reclaimed.
+    let mut child = Command::new("true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    std::fs::write(&lockfile, format!("{dead}-0-thread")).unwrap();
+    age(&lockfile);
     assert_eq!(code(&["redact", s.id(), "--secret", "--yes"]), 0, "the stale lock is reclaimed");
     assert_eq!(code(&["validate", s.id()]), 0);
     s.remove().unwrap();

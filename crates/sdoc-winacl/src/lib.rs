@@ -22,6 +22,148 @@
 /// Whether ACL enforcement is available on this platform.
 pub const SUPPORTED: bool = cfg!(windows);
 
+/// Whether a process with `pid` is currently alive (best effort).
+///
+/// A pid can be reused by another process, so callers treat `true` as
+/// "may be alive" and fail closed. On unsupported platforms, and for the
+/// special pid 0, this returns `true` (unknown means assume alive).
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    proc_impl::process_alive(pid)
+}
+
+/// Rename `from` to `to` without ever replacing an existing destination
+/// (a plain rename silently replaces files, and a directory on Windows).
+pub fn rename_noreplace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    rename_imp::rename_noreplace(from, to)
+}
+
+#[cfg(target_os = "linux")]
+mod rename_imp {
+    use std::path::Path;
+
+    pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| {
+            std::ffi::CString::new(p.as_os_str().as_bytes())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+        };
+        let (a, b) = (c(from)?, c(to)?);
+        // SAFETY: both paths are valid NUL-terminated strings for the call.
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod rename_imp {
+    use std::path::Path;
+
+    pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| {
+            std::ffi::CString::new(p.as_os_str().as_bytes())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+        };
+        let (a, b) = (c(from)?, c(to)?);
+        // SAFETY: both paths are valid NUL-terminated strings for the call.
+        let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+mod rename_imp {
+    use std::path::Path;
+
+    /// No atomic no-replace primitive: check, then rename (best effort).
+    pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+        if to.exists() {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        }
+        std::fs::rename(from, to)
+    }
+}
+
+#[cfg(windows)]
+mod rename_imp {
+    use std::path::Path;
+
+    pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let wide = |p: &Path| -> Vec<u16> {
+            p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+        };
+        let (a, b) = (wide(from), wide(to));
+        // SAFETY: both strings are NUL-terminated; no replace flag is set,
+        // so an existing destination makes the call fail.
+        let ok = unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) };
+        if ok != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+}
+
+#[cfg(unix)]
+mod proc_impl {
+    pub fn process_alive(pid: u32) -> bool {
+        // SAFETY: signal 0 performs existence/permission checks only.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            // EPERM: it exists but belongs to another user.
+            Some(libc::EPERM) => true,
+            // ESRCH: provably gone.
+            Some(libc::ESRCH) => false,
+            // Anything else proves nothing: fail closed.
+            _ => true,
+        }
+    }
+}
+
+#[cfg(windows)]
+mod proc_impl {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    pub fn process_alive(pid: u32) -> bool {
+        // SAFETY: a query-only handle for the given pid; closed below.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            // ERROR_INVALID_PARAMETER: no such process (provably gone).
+            // Anything else (access denied, ...): it may exist - fail closed.
+            const ERROR_INVALID_PARAMETER: i32 = 87;
+            return std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER);
+        }
+        let mut code = 0u32;
+        // SAFETY: `h` is a valid handle and `code` is a live u32.
+        let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+        // SAFETY: `h` was opened above and is closed exactly once.
+        unsafe { CloseHandle(h) };
+        ok != 0 && code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod proc_impl {
+    pub fn process_alive(_pid: u32) -> bool {
+        true
+    }
+}
+
 #[cfg(not(windows))]
 mod acl {
     use std::path::Path;
@@ -406,10 +548,14 @@ mod tests {
     use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSID};
 
     fn temp() -> std::path::PathBuf {
+        // The counter keeps parallel tests apart: the wall clock alone can
+        // repeat (its resolution on Windows is coarse).
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "sdoc-winacl-{}-{}",
+            "sdoc-winacl-{}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -489,6 +635,23 @@ mod tests {
             )
         };
         assert_eq!(rc, ERROR_SUCCESS, "remove DACL");
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_an_existing_destination() {
+        let dir = temp();
+        let from = dir.join("from");
+        let to = dir.join("to");
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"keep").unwrap();
+        assert!(super::rename_noreplace(&from, &to).is_err());
+        assert_eq!(std::fs::read(&to).unwrap(), b"keep", "the destination is untouched");
+        assert_eq!(std::fs::read(&from).unwrap(), b"new", "the source is untouched");
+        // A free destination succeeds.
+        std::fs::remove_file(&to).unwrap();
+        super::rename_noreplace(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
