@@ -31,7 +31,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly
-          default: true
       - run: rustup component add rust-src
       # The nightly no longer ships the clang rustup component on x86_64
       # Linux; the runner image includes clang, and we ensure it anyway.
