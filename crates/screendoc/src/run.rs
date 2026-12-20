@@ -2460,7 +2460,20 @@ fn parse_when(s: &str) -> Result<(u64, bool)> {
         m.parse().map_err(|_| bad())?,
         d.parse().map_err(|_| bad())?,
     );
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return Err(bad()),
+    };
+    if !(1..=max_day).contains(&d) {
         return Err(bad());
     }
     let days = days_from_civil(y, m, d);
@@ -2566,15 +2579,26 @@ fn report_inner(
         let exp = bundle.bundle_dir.join("exports");
         std::fs::create_dir_all(&exp)?;
         let name = if json { "report.json" } else { "report.md" };
-        std::fs::write(exp.join(name), &body)?;
+        // The bundle's inspection covered the staged session, not this
+        // generated file: apply the same secret policy to it before it
+        // joins the manifest.
+        let (safe_body, _) =
+            sdoc_core::redact::mask_rules(&body, &sdoc_core::redact::secret_rules());
+        std::fs::write(exp.join(name), &safe_body)?;
         let exports = vec![format!("exports/{name}")];
         let manifest = bundle.manifest(&exports);
         let mpath = write_share_manifest(&bundle, &manifest)?;
-        println!(
+        // With --json, stdout is exactly one JSON document.
+        let msg = format!(
             "{} report published via Safe Share: {}",
             "✓".green().bold(),
             mpath.display().to_string().bold()
         );
+        if json {
+            eprintln!("{msg}");
+        } else {
+            println!("{msg}");
+        }
     }
     Ok(0)
 }
@@ -2597,7 +2621,11 @@ fn view(action: &ViewAction) -> Result<i32> {
                 status: status.as_deref().map(sdoc_core::browse::parse_lifecycle).transpose()?,
                 mode: mode.as_deref().map(sdoc_core::browse::parse_mode).transpose()?,
                 encrypted: *encrypted,
-                oldest_first: sort.as_deref() == Some("oldest"),
+                oldest_first: match sort.as_deref() {
+                    None | Some("newest") => false,
+                    Some("oldest") => true,
+                    Some(other) => anyhow::bail!("invalid --sort `{other}` (newest or oldest)"),
+                },
                 from_unix_ms: from.map(|(ms, _)| ms),
                 to_unix_ms: to,
                 created_unix_ms: 0,
@@ -2606,13 +2634,17 @@ fn view(action: &ViewAction) -> Result<i32> {
             println!("{} saved view {}", "✓".green().bold(), v.name.bold());
         }
         ViewAction::List { json } => {
-            let views = list_views()?;
+            let listed = list_views()?;
+            // A damaged view is reported, never silently absent.
+            for p in &listed.problems {
+                eprintln!("{}", format!("warning: unreadable view {p}").yellow());
+            }
             if *json {
-                println!("{}", serde_json::to_string_pretty(&views)?);
-            } else if views.is_empty() {
+                println!("{}", serde_json::to_string_pretty(&listed)?);
+            } else if listed.views.is_empty() {
                 println!("{}", "no saved views.".dimmed());
             } else {
-                for v in &views {
+                for v in &listed.views {
                     println!("{}  {}", v.name.bold(), describe_view(v).dimmed());
                 }
             }
@@ -2669,10 +2701,23 @@ fn list(json: bool, csv: bool, tag: Option<&str>) -> Result<i32> {
     let mut metas = Session::list()?;
     if let Some(tag) = tag {
         let want = sdoc_core::tags::normalize_tag(tag)?;
-        metas.retain(|m| {
-            sdoc_core::tags::tags_in_dir(&sdoc_core::session::sessions_dir().join(&m.id))
-                .contains(&want)
-        });
+        let mut kept = Vec::new();
+        for m in metas {
+            let dir = sdoc_core::session::sessions_dir().join(&m.id);
+            match sdoc_core::tags::read_tags_in(&dir) {
+                Ok(t) => {
+                    if t.contains(&want) {
+                        kept.push(m);
+                    }
+                }
+                Err(e) => {
+                    // A damaged tag file must not silently hide a session.
+                    eprintln!("{}", format!("warning: {}: {e}", m.id).yellow());
+                    kept.push(m);
+                }
+            }
+        }
+        metas = kept;
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&metas)?);

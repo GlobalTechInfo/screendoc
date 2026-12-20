@@ -100,16 +100,18 @@ twice.
 
 - **Session tags (SDOC-070-ORG-001)** - gap: `Meta.group` is a single
   recorder-set group that no filter can select; there is no user-managed,
-  multi-valued label. Decision: add `Meta.tags` (optional, additive,
-  ignored by older versions) with `screendoc tag`, `list --tag`, a browse
-  filter and explicit Safe Share stripping. The event log is never
-  rewritten; `meta.json` is written under the session lock. Migration:
-  none (old sessions read as empty; older binaries ignore the field).
+  multi-valued label. Decision: a per-session `tags.json` (not a `Meta`
+  field: no schema change at all) with `screendoc tag`, `list --tag`, a
+  browse filter and explicit Safe Share stripping. The event log and
+  `meta.json` are never rewritten; the file is written under the session
+  lock. Migration: none (old sessions read as untagged; older binaries
+  never read the file).
 - **Saved views (SDOC-070-INV-001)** - gap: browse's filters
   (query/status/mode/encryption/sort) exist but are not persisted. A view
   is exactly such a filter set plus a name and tag selection. Decision:
-  store named views in the store root (`views.json`), read-only exposure
-  in browse (`?view=`), no new write API. No session data is duplicated.
+  store one file per named view under the store root
+  (`views/<name>.json`), read-only exposure in browse (`?view=`), no new
+  write API. No session data is duplicated.
 - **Reports (SDOC-070-REPORT-001)** - existing: `render --md` (a
   per-session guide), `insights --markdown` (an issue report), `diff`,
   `share`. Gap: no single reproducible report combining metadata,
@@ -128,12 +130,11 @@ twice.
 - **Docs (SDOC-070-DOC-001)** - gap: the README, guide, architecture and CI
   docs do not cover the v0.7 commands; this section is the storage map.
 
-Schema impact: `Meta.tags` is the only persistent addition - optional,
-defaulted, and ignored by older readers - so `EVENT_SCHEMA_VERSION` does
-not change. Downgrade: an older binary reads and records the session
-normally and simply does not show or filter tags; an older tag-unaware
-rewrite of `meta.json` would drop the field, which is documented and
-acceptable.
+Schema impact: no change to the event or metadata schema at all.
+`tags.json` and `views/` are new side files that older binaries never
+read, so `EVENT_SCHEMA_VERSION` does not change. Downgrade: an older
+binary reads and records sessions normally and simply does not show or
+filter tags or views; its rewrites never touch those files.
 
 ## Build, test and release workflows
 

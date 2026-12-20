@@ -12,7 +12,7 @@ use std::path::Path;
 use anyhow::Result;
 use sdoc_core::Session;
 use sdoc_core::event::Event;
-use sdoc_core::insights::{InsightsOptions, SessionInsights, compare_insights, session_insights};
+use sdoc_core::insights::{InsightsOptions, SessionInsights};
 use sdoc_core::redact::{RedactionSummary, SecretPolicy, apply_secret_policy};
 
 use crate::run::{fmt_started, md_code};
@@ -33,13 +33,15 @@ pub struct Report {
     pub json: serde_json::Value,
 }
 
-/// sha256 of each stored top-level artifact (the report records what it
-/// describes, so it can be reproduced and verified).
-fn digests(dir: &Path) -> BTreeMap<String, String> {
+/// sha256 of each stored top-level artifact, hashed incrementally (a
+/// large cast must not be loaded into memory), plus the names that could
+/// not be read (an incomplete inventory must be visible).
+fn digests(dir: &Path) -> (BTreeMap<String, String>, Vec<String>) {
     use sha2::{Digest, Sha256};
     let mut out = BTreeMap::new();
+    let mut errors = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
+        return (out, errors);
     };
     for entry in entries.flatten() {
         let p = entry.path();
@@ -47,11 +49,28 @@ fn digests(dir: &Path) -> BTreeMap<String, String> {
         if !p.is_file() || name.starts_with('.') {
             continue; // locks, journals and scratch files are not data
         }
-        if let Ok(bytes) = std::fs::read(&p) {
-            out.insert(name, format!("{:x}", Sha256::digest(&bytes)));
+        let hash = (|| -> std::io::Result<String> {
+            use std::io::Read as _;
+            let mut h = Sha256::new();
+            let mut reader = std::io::BufReader::new(std::fs::File::open(&p)?);
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+            }
+            Ok(format!("{:x}", h.finalize()))
+        })();
+        match hash {
+            Ok(d) => {
+                out.insert(name, d);
+            }
+            Err(e) => errors.push(format!("{name}: {e}")),
         }
     }
-    out
+    (out, errors)
 }
 
 /// The stored top-level artifacts and their sizes.
@@ -73,7 +92,9 @@ fn artifacts(dir: &Path) -> Vec<(String, u64)> {
 }
 
 /// Chapters in recorded order.
-fn chapters(session: &Session) -> Result<Vec<(u64, String, String)>> {
+fn chapters(
+    session: &Session,
+) -> std::result::Result<Vec<(u64, String, String)>, sdoc_core::CoreError> {
     Ok(session
         .read_events()?
         .into_iter()
@@ -87,6 +108,13 @@ fn chapters(session: &Session) -> Result<Vec<(u64, String, String)>> {
 }
 
 /// An elapsed offset (chapter times are relative to the session start).
+/// Drop terminal control characters: an imported cast can carry escape
+/// sequences in chapter titles, and a report must never execute them.
+/// Newlines and tabs (our own layout) stay.
+fn strip_controls(s: &str) -> String {
+    s.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect()
+}
+
 fn elapsed(ms: u64) -> String {
     let (h, m, sec, milli) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
     if h > 0 {
@@ -104,48 +132,56 @@ fn human_size(n: u64) -> String {
     }
 }
 
-/// Build the report for one session (or a pair, A vs B).
-pub fn build_report(a: &Session, b: Option<&Session>, opts: &ReportOptions) -> Result<Report> {
-    let mut summary = RedactionSummary::new(opts.secrets);
-    let io = InsightsOptions { top: 10, min_repeats: 2, secrets: opts.secrets };
+/// One session's parts, all read under its own lock.
+struct Part {
+    id: String,
+    label: &'static str,
+    md: String,
+    json: serde_json::Value,
+    ins: SessionInsights,
+    raw: BTreeMap<String, i32>,
+}
 
-    // One insights pass per session; the comparison reuses the two.
-    let mut entries: Vec<(&str, &Session, SessionInsights)> =
-        vec![("A", a, session_insights(a, &io)?)];
-    if let Some(b) = b {
-        entries.push(("B", b, session_insights(b, &io)?));
-    }
-    let cmp = match b {
-        Some(b) => Some(compare_insights(a, b, &io)?),
-        None => None,
-    };
-
-    let mut md = String::new();
-    md.push_str("# Investigation report\n\n");
-    md.push_str(&format!(
-        "- sessions: {}\n",
-        entries
-            .iter()
-            .map(|(l, s, _)| format!("{l}={}", md_code(s.id())))
-            .collect::<Vec<_>>()
-            .join(" ")
-    ));
-
-    let mask = |text: &str, summary: &mut RedactionSummary| -> String {
-        apply_secret_policy(text, opts.secrets, summary)
-    };
-
-    let mut sessions_json = Vec::new();
-    for (label, s, ins) in &entries {
+/// Read one session consistently (under its lock) and render its section.
+fn one_session(
+    s: &Session,
+    label: &'static str,
+    io: &InsightsOptions,
+    secrets: SecretPolicy,
+    summary: &mut RedactionSummary,
+) -> Result<Part> {
+    let part = s.with_lock(|| -> std::result::Result<Part, sdoc_core::CoreError> {
+        let mask = |text: &str, summary: &mut RedactionSummary| -> String {
+            apply_secret_policy(text, secrets, summary)
+        };
+        // One analysis (one event read), then the remaining files - all
+        // under the same lock, so nothing can change in between.
+        let (ins, raw) = sdoc_core::insights::analyze_session(s, io)?;
         let meta = s.read_meta()?;
-        let title = meta.title.as_deref().map(|t| mask(t, &mut summary)).unwrap_or_default();
-        let shell = meta.shell.as_deref().map(|t| mask(t, &mut summary)).unwrap_or_default();
-        let repo = meta.git.as_ref().map(|g| mask(&g.repo, &mut summary)).unwrap_or_default();
-        let tags = sdoc_core::tags::tags_in_dir(s.dir());
-        let digs = digests(s.dir());
         let chs = chapters(s)?;
+        let (digs, digest_errors) = digests(s.dir());
         let arts = artifacts(s.dir());
 
+        let title = meta.title.as_deref().map(|t| mask(t, summary)).unwrap_or_default();
+        let shell = meta.shell.as_deref().map(|t| mask(t, summary)).unwrap_or_default();
+        let repo = meta.git.as_ref().map(|g| mask(&g.repo, summary)).unwrap_or_default();
+        let tags: Vec<String> =
+            sdoc_core::tags::tags_in_dir(s.dir()).iter().map(|t| mask(t, summary)).collect();
+        // Everything emitted is masked, including names and digest keys.
+        let chs_json: Vec<serde_json::Value> = chs
+            .iter()
+            .map(|(at, t, src)| {
+                serde_json::json!({"at_ms": at, "title": mask(t, summary), "source": src})
+            })
+            .collect();
+        let arts_json: Vec<serde_json::Value> = arts
+            .iter()
+            .map(|(n, z)| serde_json::json!({"name": mask(n, summary), "bytes": z}))
+            .collect();
+        let dig_json: serde_json::Map<String, serde_json::Value> =
+            digs.iter().map(|(k, v)| (mask(k, summary), serde_json::json!(v))).collect();
+
+        let mut md = String::new();
         md.push_str(&format!("\n## Session {label}: {}\n\n", md_code(s.id())));
         md.push_str(&format!(
             "- title: {}\n",
@@ -175,20 +211,30 @@ pub fn build_report(a: &Session, b: Option<&Session>, opts: &ReportOptions) -> R
         md.push_str(&format!("- encrypted at rest: {}\n", s.is_encrypted()));
 
         md.push_str(&format!("\n### Chapters ({})\n\n", chs.len()));
-        for (at, t, src) in &chs {
+        for c in &chs_json {
             md.push_str(&format!(
-                "- {} · {} ({src})\n",
-                elapsed(*at),
-                md_code(&mask(t, &mut summary))
+                "- {} · {} ({})\n",
+                elapsed(c["at_ms"].as_u64().unwrap_or(0)),
+                md_code(c["title"].as_str().unwrap_or_default()),
+                c["source"].as_str().unwrap_or_default()
+            ));
+        }
+        md.push_str("\n### Artifacts\n\n");
+        for a in &arts_json {
+            md.push_str(&format!(
+                "- {} - {}\n",
+                md_code(a["name"].as_str().unwrap_or_default()),
+                human_size(a["bytes"].as_u64().unwrap_or(0))
+            ));
+        }
+        if !digest_errors.is_empty() {
+            md.push_str(&format!(
+                "\n_digest errors (the inventory is incomplete): {}_\n",
+                digest_errors.join("; ")
             ));
         }
 
-        md.push_str("\n### Artifacts\n\n");
-        for (n, size) in &arts {
-            md.push_str(&format!("- {} - {}\n", md_code(n), human_size(*size)));
-        }
-
-        sessions_json.push(serde_json::json!({
+        let json = serde_json::json!({
             "label": label,
             "id": s.id(),
             "encrypted": s.is_encrypted(),
@@ -200,39 +246,85 @@ pub fn build_report(a: &Session, b: Option<&Session>, opts: &ReportOptions) -> R
             "duration_ms": meta.duration_ms,
             "state": meta.state().to_string(),
             "insights": ins.to_json(),
-            "chapters": chs.iter().map(|(at, t, src)| serde_json::json!({
-                "at_ms": at, "title": t, "source": src,
-            })).collect::<Vec<_>>(),
-            "artifacts": arts.iter().map(|(n, z)| serde_json::json!({"name": n, "bytes": z})).collect::<Vec<_>>(),
-            "source_digests": digs,
-        }));
+            "chapters": chs_json,
+            "artifacts": arts_json,
+            "source_digests": dig_json,
+            "digest_errors": digest_errors,
+        });
+        Ok(Part { id: s.id().to_string(), label, md, json, ins, raw })
+    })?;
+    Ok(part)
+}
+
+/// One sentence for the policy actually applied.
+fn policy_note(p: SecretPolicy) -> &'static str {
+    match p {
+        SecretPolicy::Mask => {
+            "command text and metadata are masked; masking cannot detect every secret"
+        }
+        SecretPolicy::Warn => "command text and metadata are NOT masked (--secrets warn)",
+        SecretPolicy::Allow => "command text and metadata are NOT masked (--secrets allow)",
+    }
+}
+
+/// Build the report for one session (or a pair, A vs B).
+pub fn build_report(a: &Session, b: Option<&Session>, opts: &ReportOptions) -> Result<Report> {
+    let io = InsightsOptions { top: 10, min_repeats: 2, secrets: opts.secrets };
+    let mut summary = RedactionSummary::new(opts.secrets);
+
+    let pa = one_session(a, "A", &io, opts.secrets, &mut summary)?;
+    let pb = b.map(|b| one_session(b, "B", &io, opts.secrets, &mut summary)).transpose()?;
+
+    // The comparison reuses the two analyses: nothing is read twice.
+    let cmp = pb.as_ref().map(|pb| {
+        sdoc_core::insights::compare_analyzed(
+            (pa.ins.clone(), pa.raw.clone()),
+            (pb.ins.clone(), pb.raw.clone()),
+            &io,
+        )
+    });
+
+    let mut md = String::new();
+    md.push_str("# Investigation report\n\n");
+    md.push_str(&format!(
+        "- sessions: {}\n",
+        std::iter::once(&pa)
+            .chain(pb.iter())
+            .map(|p| format!("{}={}", p.label, md_code(&p.id)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
+    md.push_str(&pa.md);
+    if let Some(pb) = &pb {
+        md.push_str(&pb.md);
     }
 
-    // The command summary of A (already masked by the insights machinery).
-    let ins_a = &entries[0].2;
-    md.push_str("\n## Commands\n\n");
-    md.push_str(&format!(
-        "- {} commands: {} ok, {} failed, {} unknown (success {:.1}%)\n",
-        ins_a.total_commands,
-        ins_a.succeeded,
-        ins_a.failed,
-        ins_a.unknown,
-        ins_a.success_rate * 100.0
-    ));
-    for r in &ins_a.repeated_failures {
+    // The command summary of each session (masked by the insights pass).
+    for p in std::iter::once(&pa).chain(pb.iter()) {
+        md.push_str(&format!("\n## Commands ({})\n\n", p.label));
         md.push_str(&format!(
-            "- repeated failure: {} ({}x, last rc {})\n",
-            md_code(&r.command),
-            r.failures,
-            r.last_exit_code
+            "- {} commands: {} ok, {} failed, {} unknown (success {:.1}%)\n",
+            p.ins.total_commands,
+            p.ins.succeeded,
+            p.ins.failed,
+            p.ins.unknown,
+            p.ins.success_rate * 100.0
         ));
-    }
-    for l in &ins_a.longest {
-        md.push_str(&format!(
-            "- longest (estimated): {} ~{:.1}s\n",
-            md_code(&l.command),
-            l.estimated_ms as f64 / 1000.0
-        ));
+        for r in &p.ins.repeated_failures {
+            md.push_str(&format!(
+                "- repeated failure: {} ({}x, last rc {})\n",
+                md_code(&r.command),
+                r.failures,
+                r.last_exit_code
+            ));
+        }
+        for l in &p.ins.longest {
+            md.push_str(&format!(
+                "- longest (estimated): {} ~{:.1}s\n",
+                md_code(&l.command),
+                l.estimated_ms as f64 / 1000.0
+            ));
+        }
     }
 
     let mut changes_json = serde_json::Value::Null;
@@ -248,7 +340,25 @@ pub fn build_report(a: &Session, b: Option<&Session>, opts: &ReportOptions) -> R
             serde_json::json!({"newly_failed": c.newly_failed, "now_passing": c.now_passing});
     }
 
-    let notes_masked = opts.notes.as_deref().map(|n| mask(n, &mut summary)).unwrap_or_default();
+    // Detections (rule names and counts only): the report's own masking
+    // plus each session's command detections, and the notes.
+    let mut detections = summary.by_rule_json();
+    for p in std::iter::once(&pa).chain(pb.iter()) {
+        detections = sdoc_core::insights::merge_detections(&detections, &p.ins.detections);
+    }
+    if let Some(o) = detections.as_object()
+        && !o.is_empty()
+    {
+        md.push_str(&format!(
+            "\n## Detections (names only)\n\n- {}\n",
+            o.iter().map(|(k, v)| format!("{k} ×{v}")).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let notes_masked = opts
+        .notes
+        .as_deref()
+        .map(|n| apply_secret_policy(n, opts.secrets, &mut summary))
+        .unwrap_or_default();
     if !notes_masked.is_empty() {
         md.push_str("\n## Notes\n\n");
         md.push_str(&notes_masked);
@@ -256,23 +366,24 @@ pub fn build_report(a: &Session, b: Option<&Session>, opts: &ReportOptions) -> R
     }
 
     md.push_str(&format!(
-        "\n---\n_Command text and metadata are masked per the secret policy ({}). \
-         Runtimes are estimates. No raw terminal output is included._\n",
-        format!("{:?}", opts.secrets).to_lowercase()
+        "\n---\n_{}. Runtimes are estimates. No raw terminal output is included._\n",
+        policy_note(opts.secrets)
     ));
 
     let json = serde_json::json!({
         "schema": "screendoc-report-v1",
         "policy": format!("{:?}", opts.secrets).to_lowercase(),
-        "sessions": sessions_json,
+        "sessions": std::iter::once(pa.json.clone()).chain(pb.iter().map(|p| p.json.clone())).collect::<Vec<_>>(),
         "outcome_changes": changes_json,
         "notes": notes_masked,
+        "detections": detections,
         "warnings": [
-            "command texts and metadata are masked; masking cannot detect every secret",
+            policy_note(opts.secrets),
             "runtimes are estimates, not measured durations",
         ],
     });
-    Ok(Report { markdown: md, json })
+    // The Markdown is what a terminal prints: no control characters.
+    Ok(Report { markdown: strip_controls(&md), json })
 }
 
 #[cfg(test)]
@@ -324,12 +435,17 @@ mod tests {
 
     #[test]
     fn reports_are_deterministic_and_masked() -> Result<()> {
-        let s = session(&[(0, "echo ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]);
+        let token = format!("ghp_{}", "a".repeat(36));
+        let cmd = format!("echo {token}");
+        // Repeated failures are always listed, so the secret would show.
+        let s = session(&[(1, &cmd), (1, &cmd)]);
         let before = std::fs::read(s.events_path())?;
         let one = build_report(&s, None, &opts())?;
         let two = build_report(&s, None, &opts())?;
         assert_eq!(one.markdown, two.markdown, "the same input reports identically");
-        assert!(!one.markdown.contains("ghp_aaaa"), "command text is masked: {}", one.markdown);
+        // The whole payload is gone, not just a prefix.
+        assert!(!one.markdown.contains(&token), "command text is masked: {}", one.markdown);
+        assert!(!one.json.to_string().contains(&token), "the JSON form is masked too");
         assert_eq!(one.json["schema"], "screendoc-report-v1");
         assert_eq!(one.json["policy"], "mask");
         assert_eq!(std::fs::read(s.events_path())?, before, "the source is unchanged");
@@ -349,7 +465,11 @@ mod tests {
         assert!(r.markdown.contains("Outcome changes"), "{}", r.markdown);
         assert!(!r.markdown.contains("ghp_aaaa"), "notes are masked too");
         assert_eq!(r.json["sessions"].as_array().map(Vec::len), Some(2));
-        assert!(r.json["outcome_changes"]["newly_failed"].as_array().is_some());
+        let nf = r.json["outcome_changes"]["newly_failed"].as_array().expect("an array");
+        assert!(
+            nf.iter().any(|v| v.as_str() == Some("build")),
+            "the broken command is reported: {nf:?}"
+        );
         a.remove().ok();
         b.remove().ok();
         Ok(())
@@ -357,11 +477,49 @@ mod tests {
 
     #[test]
     fn warn_policy_keeps_text_but_reports() -> Result<()> {
-        let s = session(&[(0, "echo ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]);
+        let token = format!("ghp_{}", "a".repeat(36));
+        let cmd = format!("echo {token}");
+        let s = session(&[(1, &cmd), (1, &cmd)]);
         let o = ReportOptions { secrets: SecretPolicy::Warn, notes: None };
         let r = build_report(&s, None, &o)?;
         assert_eq!(r.json["policy"], "warn");
+        assert!(r.markdown.contains(&token), "warn keeps the text: {}", r.markdown);
+        assert!(
+            r.json["warnings"][0].as_str().unwrap_or_default().contains("NOT masked"),
+            "the warning states what actually happened: {}",
+            r.json["warnings"]
+        );
+        // The detection summary is still reported.
+        assert!(r.json["detections"].as_object().is_some_and(|o| !o.is_empty()));
         s.remove().ok();
         Ok(())
+    }
+
+    #[test]
+    fn terminal_controls_are_stripped() {
+        let s = session(&[]);
+        s.append_event(&Event::Chapter {
+            at_ms: 1,
+            title: "evil\u{1b}]52;c;SGVsbG8=\u{7}title".into(),
+            source: ChapterSource::Manual,
+        })
+        .unwrap();
+        let r = build_report(&s, None, &opts()).unwrap();
+        assert!(!r.markdown.contains('\u{1b}'), "escape bytes never reach the terminal");
+        assert!(!r.markdown.contains('\u{7}'), "nor the OSC terminator");
+        s.remove().ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unreadable_artifacts_are_reported_not_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = session(&[]);
+        std::fs::set_permissions(s.cast_path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = build_report(&s, None, &opts()).unwrap();
+        let errs = r.json["sessions"][0]["digest_errors"].as_array().expect("an array");
+        assert!(!errs.is_empty(), "an artifact without a digest is visible: {errs:?}");
+        std::fs::set_permissions(s.cast_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        s.remove().ok();
     }
 }

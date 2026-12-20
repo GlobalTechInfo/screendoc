@@ -107,10 +107,18 @@ struct ListQuery {
     page_size: Option<u32>,
 }
 
-/// The longest accepted free-text query (bounded request size).
-const MAX_Q: usize = 200;
+/// The longest accepted free-text query (bounded request size; the
+/// same limit saved views are validated against).
+const MAX_Q: usize = sdoc_core::views::MAX_QUERY;
 
 async fn list_handler(Query(p): Query<ListQuery>) -> Response {
+    if let Some(t) = &p.tag {
+        for part in t.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+            if let Err(e) = sdoc_core::tags::normalize_tag(part) {
+                return bad_request(format!("bad tag filter: {e}"));
+            }
+        }
+    }
     if p.q.as_deref().is_some_and(|q| q.chars().count() > MAX_Q) {
         return bad_request(format!("the q filter is longer than {MAX_Q} characters"));
     }
@@ -118,7 +126,11 @@ async fn list_handler(Query(p): Query<ListQuery>) -> Response {
         q: p.q,
         page: p.page.unwrap_or(1),
         page_size: p.page_size.unwrap_or(browse::DEFAULT_PAGE_SIZE),
-        tag: p.tag,
+        // `tag=a,b` requires every listed tag.
+        tags: p
+            .tag
+            .map(|t| t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+            .unwrap_or_default(),
         from_unix_ms: p.from,
         to_unix_ms: p.to,
         ..Default::default()
@@ -159,6 +171,7 @@ async fn list_handler(Query(p): Query<ListQuery>) -> Response {
 
 async fn views_handler() -> Response {
     match sdoc_core::views::list_views() {
+        // One object: the readable views and the damaged files.
         Ok(v) => Json(v).into_response(),
         Err(e) => internal(&e.to_string()),
     }

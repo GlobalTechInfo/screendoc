@@ -153,11 +153,11 @@ impl CompareInsights {
 /// order; estimates (command runtimes) are clearly labeled. A session
 /// with no command events is a valid, empty result, not an error.
 pub fn session_insights(session: &Session, opts: &InsightsOptions) -> Result<SessionInsights> {
-    Ok(compute_insights(session, opts)?.0)
+    Ok(analyze_session(session, opts)?.0)
 }
 
 /// One read of a session, shared by its summary and its raw outcome keys.
-fn compute_insights(
+pub fn analyze_session(
     session: &Session,
     opts: &InsightsOptions,
 ) -> Result<(SessionInsights, BTreeMap<String, i32>)> {
@@ -302,7 +302,7 @@ fn compute_insights(
 }
 
 /// Sum two per-rule detection objects.
-fn merge_detections(a: &serde_json::Value, b: &serde_json::Value) -> serde_json::Value {
+pub fn merge_detections(a: &serde_json::Value, b: &serde_json::Value) -> serde_json::Value {
     let mut map = a.as_object().cloned().unwrap_or_default();
     if let Some(ob) = b.as_object() {
         for (k, v) in ob {
@@ -321,8 +321,20 @@ pub fn compare_insights(
     b: &Session,
     opts: &InsightsOptions,
 ) -> Result<CompareInsights> {
-    let (ai, ra) = compute_insights(a, opts)?;
-    let (bi, rb) = compute_insights(b, opts)?;
+    let a2 = analyze_session(a, opts)?;
+    let b2 = analyze_session(b, opts)?;
+    Ok(compare_analyzed(a2, b2, opts))
+}
+
+/// Compare two sessions that were already analyzed (each from one event
+/// snapshot), so nothing is read twice.
+pub fn compare_analyzed(
+    a: (SessionInsights, BTreeMap<String, i32>),
+    b: (SessionInsights, BTreeMap<String, i32>),
+    opts: &InsightsOptions,
+) -> CompareInsights {
+    let (ai, ra) = a;
+    let (bi, rb) = b;
     let mut newly_failed = Vec::new();
     let mut now_passing = Vec::new();
     for (text, code_b) in &rb {
@@ -355,7 +367,7 @@ pub fn compare_insights(
         &merge_detections(&ai.detections, &bi.detections),
         &summary.by_rule_json(),
     );
-    Ok(CompareInsights { a: ai, b: bi, newly_failed, now_passing, detections })
+    CompareInsights { a: ai, b: bi, newly_failed, now_passing, detections }
 }
 
 #[cfg(test)]

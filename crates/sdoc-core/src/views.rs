@@ -15,6 +15,8 @@ use crate::session::{data_root, now_unix_ms, write_private_file};
 
 /// The longest view name, in characters.
 pub const MAX_VIEW_NAME: usize = 64;
+/// The longest saved query, in characters (the browse API's limit).
+pub const MAX_QUERY: usize = 200;
 
 /// A named, reusable session filter.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -77,7 +79,7 @@ impl View {
             mode: self.mode,
             encrypted: self.encrypted,
             status: self.status,
-            tag: self.tags.first().cloned(),
+            tags: self.tags.clone(),
             sort: if self.oldest_first { SortOrder::Oldest } else { SortOrder::Newest },
             from_unix_ms: self.from_unix_ms,
             to_unix_ms: self.to_unix_ms,
@@ -85,9 +87,26 @@ impl View {
         }
     }
 
-    /// Whether `s` matches every constraint (tags beyond the first too).
+    /// Whether `s` matches every constraint the view stores (the same
+    /// predicates `list_sessions` applies).
     pub fn matches(&self, s: &crate::browse::SessionSummary) -> bool {
-        self.tags.iter().all(|t| s.tags.contains(t))
+        let q_ok = self.q.as_deref().is_none_or(|q| {
+            let needle = q.to_lowercase();
+            [
+                s.id.as_str(),
+                s.title.as_deref().unwrap_or(""),
+                s.group.as_deref().unwrap_or(""),
+                s.shell.as_deref().unwrap_or(""),
+                s.git_repo.as_deref().unwrap_or(""),
+            ]
+            .join("\u{1}")
+            .to_lowercase()
+            .contains(&needle)
+        });
+        q_ok && self.status.is_none_or(|st| s.state == st)
+            && self.mode.is_none_or(|m| s.mode == m)
+            && self.encrypted.is_none_or(|e| s.encrypted == e)
+            && self.tags.iter().all(|t| s.tags.contains(t))
             && self.from_unix_ms.is_none_or(|f| s.started_unix_ms >= f)
             && self.to_unix_ms.is_none_or(|t| s.started_unix_ms <= t)
     }
@@ -104,6 +123,15 @@ pub fn save_view(mut view: View) -> Result<View> {
         && f > t
     {
         return Err(CoreError::Other("the view's start is after its end".into()));
+    }
+    if let Some(q) = &view.q
+        && q.chars().count() > MAX_QUERY
+    {
+        // The browse API rejects longer queries, so a view holding one
+        // would never return results.
+        return Err(CoreError::Other(format!(
+            "the view's query is longer than {MAX_QUERY} characters"
+        )));
     }
     let now = now_unix_ms();
     match load_view(&view.name)? {
@@ -131,10 +159,20 @@ pub fn load_view(name: &str) -> Result<Option<View>> {
     }
 }
 
-/// Every saved view, by name.
-pub fn list_views() -> Result<Vec<View>> {
+/// The saved views plus the files that could not be read (so a damaged
+/// view is never mistaken for a deleted one).
+#[derive(Debug, Default, serde::Serialize)]
+pub struct ViewList {
+    /// The readable views, by name.
+    pub views: Vec<View>,
+    /// One message per unreadable or malformed view file.
+    pub problems: Vec<String>,
+}
+
+/// Every saved view, by name, with the damaged ones reported.
+pub fn list_views() -> Result<ViewList> {
     let dir = views_dir();
-    let mut out = Vec::new();
+    let mut out = ViewList::default();
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
@@ -146,14 +184,16 @@ pub fn list_views() -> Result<Vec<View>> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        // One unreadable view must not hide the others.
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(v) = serde_json::from_slice::<View>(&bytes)
+        let name = entry.file_name().to_string_lossy().into_owned();
+        match std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice::<View>(&b).map_err(|e| e.to_string()))
         {
-            out.push(v);
+            Ok(v) => out.views.push(v),
+            Err(e) => out.problems.push(format!("{name}: {e}")),
         }
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.views.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
 
@@ -204,7 +244,9 @@ mod tests {
         let updated = save_view(again)?;
         assert_eq!(updated.created_unix_ms, v.created_unix_ms);
         assert!(updated.updated_unix_ms >= v.updated_unix_ms);
-        assert!(list_views()?.iter().any(|x| x.name == name));
+        // The update really persisted.
+        assert_eq!(load_view(&name)?.expect("saved").q.as_deref(), Some("cargo test"));
+        assert!(list_views()?.views.iter().any(|x| x.name == name));
         assert!(delete_view(&name)?);
         assert!(!delete_view(&name)?);
         assert!(load_view(&name)?.is_none());
@@ -237,7 +279,7 @@ mod tests {
         };
         ha.join().expect("a");
         hb.join().expect("b");
-        let names: Vec<String> = list_views()?.into_iter().map(|v| v.name).collect();
+        let names: Vec<String> = list_views()?.views.into_iter().map(|v| v.name).collect();
         assert!(names.contains(&a) && names.contains(&b), "{names:?}");
         delete_view(&a)?;
         delete_view(&b)?;
@@ -275,6 +317,15 @@ mod tests {
         assert!(page.items.iter().any(|x| x.id == s.id()), "{:?}", page.items.len());
         let summary = page.items.iter().find(|x| x.id == s.id()).unwrap();
         assert!(v.matches(summary));
+        // An untagged session is filtered out (the tag is not ignored).
+        let other = Session::create(&crate::event::Meta {
+            id: crate::session::new_session_id(),
+            ..m.clone()
+        })?;
+        let page =
+            crate::browse::list_sessions(&ListOptions { page_size: 200, ..v.list_options() })?;
+        assert!(!page.items.iter().any(|x| x.id == other.id()), "untagged sessions are excluded");
+        other.remove()?;
         s.remove()?;
         Ok(())
     }

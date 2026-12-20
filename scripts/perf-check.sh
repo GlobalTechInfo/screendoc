@@ -133,6 +133,41 @@ measure "diff (pair)" "$BIN" diff "$BIGID" "$OTHER" --json
 MEASURE_MAX_RC=0
 budget "diff" 5 419430
 
+# The browser's data path (list_sessions, including the per-session tag
+# lookups) is measured over real HTTP, not only through `list`.
+"$BIN" browse --port 0 > "$WORK/browse.log" 2>&1 &
+BPID=$!
+BURL=""
+for _ in $(seq 1 50); do
+  BURL=$(sed -n 's/.*\(http:\/\/127\.0\.0\.1:[0-9]*\).*/\1/p' "$WORK/browse.log" | head -n1)
+  [ -n "$BURL" ] && break
+  sleep 0.1
+done
+if [ -n "$BURL" ]; then
+  BROWSE_S=$(python3 - "$BURL" <<'PY'
+import sys, time, urllib.request
+t = time.monotonic()
+with urllib.request.urlopen(sys.argv[1] + "/api/sessions?page_size=50") as r:
+    r.read()
+print(f"{time.monotonic() - t:.2f}")
+PY
+)
+  # Peak RSS of the server itself (Linux; other hosts skip that check).
+  BROWSE_KB=$(awk '/VmHWM/{print $2}' "/proc/$BPID/status" 2>/dev/null || echo 0)
+  echo "browse api (page): ${BROWSE_S}s  $((BROWSE_KB / 1024)) MB"
+  awk -v s="$BROWSE_S" 'BEGIN { exit !(s <= 3) }' ||
+    { echo "FAIL: browse api took ${BROWSE_S}s > 3s"; FAIL=1; }
+  if [ "$BROWSE_KB" -gt 0 ]; then
+    [ "$BROWSE_KB" -le 419430 ] ||
+      { echo "FAIL: browse api peak RSS ${BROWSE_KB}KB > 419430KB"; FAIL=1; }
+  fi
+else
+  echo "FAIL: the browse server did not start"
+  FAIL=1
+fi
+kill -TERM "$BPID" 2>/dev/null || true
+wait "$BPID" 2>/dev/null || true
+
 # --- budgets (loose, measured baselines; see docs/release-validation.md) ---
 if [ -n "${RSS:-}" ]; then
   [ "$RSS" -gt 419430 ] && { echo "FAIL: peak RSS ${RSS}KB > 419430KB (400MB)"; FAIL=1; }

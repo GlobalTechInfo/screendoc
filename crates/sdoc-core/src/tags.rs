@@ -37,22 +37,11 @@ pub fn normalize_tag(tag: &str) -> Result<String> {
     Ok(t)
 }
 
-/// The tags stored in a session directory, sorted (empty on any read
-/// problem: a listing must stay robust; [`read_tags`] is the strict form).
-pub fn tags_in_dir(dir: &Path) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(dir.join(TAGS_FILE)) else {
-        return Vec::new();
-    };
-    let mut tags: Vec<String> = serde_json::from_slice(&bytes).unwrap_or_default();
-    tags.sort();
-    tags.dedup();
-    tags
-}
-
-/// The tags of `session`, sorted and deduplicated (empty when untagged).
-/// A malformed file is an error, not silently empty.
-pub fn read_tags(session: &Session) -> Result<Vec<String>> {
-    match std::fs::read(session.dir().join(TAGS_FILE)) {
+/// The tags stored in a session directory, sorted; a malformed file is an
+/// error (callers decide how loud to be: a listing shows a warning, a tag
+/// filter must not silently drop the session).
+pub fn read_tags_in(dir: &Path) -> Result<Vec<String>> {
+    match std::fs::read(dir.join(TAGS_FILE)) {
         Ok(bytes) => {
             let mut tags: Vec<String> = serde_json::from_slice(&bytes)
                 .map_err(|e| CoreError::Other(format!("malformed {TAGS_FILE}: {e}")))?;
@@ -63,6 +52,18 @@ pub fn read_tags(session: &Session) -> Result<Vec<String>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// [`read_tags_in`] with any problem flattened to "no tags" (display-only
+/// callers that cannot show the error).
+pub fn tags_in_dir(dir: &Path) -> Vec<String> {
+    read_tags_in(dir).unwrap_or_default()
+}
+
+/// The tags of `session`, sorted and deduplicated (empty when untagged).
+/// A malformed file is an error, not silently empty.
+pub fn read_tags(session: &Session) -> Result<Vec<String>> {
+    read_tags_in(session.dir())
 }
 
 /// Add, remove or clear tags atomically under the session lock; returns

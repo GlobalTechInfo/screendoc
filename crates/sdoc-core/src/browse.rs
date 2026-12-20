@@ -43,6 +43,8 @@ pub struct SessionSummary {
     pub git_repo: Option<String>,
     /// User tags (sorted; see [`crate::tags`]).
     pub tags: Vec<String>,
+    /// Why the tags could not be read, when that is the case.
+    pub tags_error: Option<String>,
 }
 
 impl SessionSummary {
@@ -52,6 +54,10 @@ impl SessionSummary {
     pub fn from_meta(id: &str, m: &Meta) -> Result<Self> {
         let dir = sessions_dir().join(id);
         let encrypted = dir.join(crate::encryption::ENCRYPTED_SIDECAR).exists();
+        let (tags, tags_error) = match crate::tags::read_tags_in(&dir) {
+            Ok(t) => (t, None),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        };
         Ok(Self {
             id: m.id.clone(),
             title: m.title.clone(),
@@ -63,7 +69,8 @@ impl SessionSummary {
             state: m.state(),
             shell: m.shell.clone(),
             git_repo: m.git.as_ref().map(|g| g.repo.clone()),
-            tags: crate::tags::tags_in_dir(&dir),
+            tags,
+            tags_error,
         })
     }
 }
@@ -91,8 +98,8 @@ pub struct ListOptions {
     pub encrypted: Option<bool>,
     /// Restrict to one lifecycle state.
     pub status: Option<Lifecycle>,
-    /// Restrict to sessions carrying this tag.
-    pub tag: Option<String>,
+    /// Restrict to sessions carrying every one of these tags.
+    pub tags: Vec<String>,
     /// Restrict to sessions started at or after this instant (Unix ms).
     pub from_unix_ms: Option<u64>,
     /// Restrict to sessions started at or before this instant (Unix ms).
@@ -148,9 +155,10 @@ pub fn list_sessions(opts: &ListOptions) -> Result<ListPage> {
     if let Some(status) = opts.status {
         rows.retain(|s| s.state == status);
     }
-    if let Some(tag) = &opts.tag {
-        let want = crate::tags::normalize_tag(tag)?;
-        rows.retain(|s| s.tags.contains(&want));
+    if !opts.tags.is_empty() {
+        let want =
+            opts.tags.iter().map(|t| crate::tags::normalize_tag(t)).collect::<Result<Vec<_>>>()?;
+        rows.retain(|s| want.iter().all(|t| s.tags.contains(t)));
     }
     if let Some(f) = opts.from_unix_ms {
         rows.retain(|s| s.started_unix_ms >= f);
