@@ -69,13 +69,21 @@ mod rename_imp {
         }
         let e = std::io::Error::last_os_error();
         // An old kernel, or a filesystem without RENAME_NOREPLACE: fall
-        // back to check-then-rename (best effort, documented).
+        // back to check-then-rename. No atomic no-replace exists for a
+        // directory without the syscall, so the check is as strict as it
+        // can be - any entry counts, including a dangling symlink
+        // (`exists()` would miss it and the rename would replace it) -
+        // and the small race is documented in Session::rename.
         if matches!(
             e.raw_os_error(),
             Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
         ) {
-            if to.exists() {
-                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+            match std::fs::symlink_metadata(to) {
+                Ok(_) => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+                }
+                Err(me) if me.kind() == std::io::ErrorKind::NotFound => {}
+                Err(me) => return Err(me),
             }
             return std::fs::rename(from, to);
         }
