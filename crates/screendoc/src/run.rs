@@ -2556,7 +2556,7 @@ fn report_inner(
     let rep = crate::report::build_report(
         &a,
         bb.as_ref(),
-        &crate::report::ReportOptions { secrets: policy, notes },
+        &crate::report::ReportOptions { secrets: policy, notes: notes.clone(), sanitized: false },
     )?;
     let body = if json { serde_json::to_string_pretty(&rep.json)? } else { rep.markdown.clone() };
     match out {
@@ -2567,6 +2567,14 @@ fn report_inner(
     }
     if let Some(dir) = share {
         // Publishing goes through Safe Share: stage, redact, re-inspect.
+        // The shared report is rebuilt without the private context Safe
+        // Share strips, so the bundle cannot restore it.
+        let shared = crate::report::build_report(
+            &a,
+            bb.as_ref(),
+            &crate::report::ReportOptions { secrets: policy, notes, sanitized: true },
+        )?;
+        let body = if json { serde_json::to_string_pretty(&shared.json)? } else { shared.markdown };
         let bundle = sdoc_core::share::prepare_share(id, dir, &sdoc_core::redact::secret_rules())?;
         if !bundle.exportable() {
             eprintln!(

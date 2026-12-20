@@ -19,19 +19,25 @@ mkdir -p "$HOME"
 TOKEN="ghp_$(printf 'a%.0s' {1..18})$(printf '0%.0s' {1..18})"
 OUT="$WORK/artifacts"
 
-# One good step carrying a secret, one failing step.
-"$HERE/ci-record.sh" --out "$OUT" --share \
-  "ok=echo hello $TOKEN" "bad=false" >/dev/null 2>&1
+# 1) A run whose steps succeed, one of them carrying a secret: the bundle
+#    must be staged and the secret must not survive in it.
+"$HERE/ci-record.sh" --out "$OUT" --share "ok=echo hello $TOKEN" >/dev/null 2>&1
 rc=$?
-[ "$rc" -eq 1 ] || { echo "FAIL: a failed step must exit 1 (got $rc)"; exit 1; }
+[ "$rc" -eq 0 ] || { echo "FAIL: a successful run must exit 0 (got $rc)"; exit 1; }
 
 ls "$OUT"/share/screendoc-share-*/share-manifest.json >/dev/null 2>&1 ||
   { echo "FAIL: no Safe Share bundle was staged"; exit 1; }
 
-if grep -rl -- "$TOKEN" "$OUT/share" >/dev/null 2>&1; then
+if grep -rq -- "$TOKEN" "$OUT/share"; then
   echo "FAIL: the secret fixture leaked into the shared artifacts"
   exit 1
 fi
+
+# 2) A run with a failing step: the exit code propagates.
+OUT_FAIL="$WORK/artifacts-fail"
+"$HERE/ci-record.sh" --out "$OUT_FAIL" --share "bad=false" >/dev/null 2>&1
+rc=$?
+[ "$rc" -eq 1 ] || { echo "FAIL: a failed step must exit 1 (got $rc)"; exit 1; }
 
 # Only the verified bundles are selected: no loose logs or scratch files
 # at the upload root (the bundles' own redacted artifacts are the product).

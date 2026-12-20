@@ -23,6 +23,9 @@ pub struct ReportOptions {
     pub secrets: SecretPolicy,
     /// Free-form notes (masked like everything else).
     pub notes: Option<String>,
+    /// Omit the private context Safe Share strips (title, shell,
+    /// repository, tags). Used for a report that is published through it.
+    pub sanitized: bool,
 }
 
 /// The built report: the Markdown document and the stable JSON form.
@@ -148,6 +151,7 @@ fn one_session(
     label: &'static str,
     io: &InsightsOptions,
     secrets: SecretPolicy,
+    sanitized: bool,
     summary: &mut RedactionSummary,
 ) -> Result<Part> {
     let part = s.with_lock(|| -> std::result::Result<Part, sdoc_core::CoreError> {
@@ -162,11 +166,31 @@ fn one_session(
         let (digs, digest_errors) = digests(s.dir());
         let arts = artifacts(s.dir());
 
-        let title = meta.title.as_deref().map(|t| mask(t, summary)).unwrap_or_default();
-        let shell = meta.shell.as_deref().map(|t| mask(t, summary)).unwrap_or_default();
-        let repo = meta.git.as_ref().map(|g| mask(&g.repo, summary)).unwrap_or_default();
-        let tags: Vec<String> =
-            sdoc_core::tags::tags_in_dir(s.dir()).iter().map(|t| mask(t, summary)).collect();
+        // A sanitized report carries no private context at all (the same
+        // fields Safe Share strips from a staged session).
+        let title = meta
+            .title
+            .as_deref()
+            .filter(|_| !sanitized)
+            .map(|t| mask(t, summary))
+            .unwrap_or_default();
+        let shell = meta
+            .shell
+            .as_deref()
+            .filter(|_| !sanitized)
+            .map(|t| mask(t, summary))
+            .unwrap_or_default();
+        let repo = meta
+            .git
+            .as_ref()
+            .filter(|_| !sanitized)
+            .map(|g| mask(&g.repo, summary))
+            .unwrap_or_default();
+        let tags: Vec<String> = if sanitized {
+            Vec::new()
+        } else {
+            sdoc_core::tags::tags_in_dir(s.dir()).iter().map(|t| mask(t, summary)).collect()
+        };
         // Everything emitted is masked, including names and digest keys.
         let chs_json: Vec<serde_json::Value> = chs
             .iter()
@@ -183,10 +207,12 @@ fn one_session(
 
         let mut md = String::new();
         md.push_str(&format!("\n## Session {label}: {}\n\n", md_code(s.id())));
-        md.push_str(&format!(
-            "- title: {}\n",
-            if title.is_empty() { "(none)".into() } else { title.clone() }
-        ));
+        if !sanitized {
+            md.push_str(&format!(
+                "- title: {}\n",
+                if title.is_empty() { "(none)".into() } else { title.clone() }
+            ));
+        }
         md.push_str(&format!(
             "- started: {} · duration: {}\n",
             fmt_started(meta.started_unix_ms),
@@ -272,8 +298,10 @@ pub fn build_report(a: &Session, b: Option<&Session>, opts: &ReportOptions) -> R
     let io = InsightsOptions { top: 10, min_repeats: 2, secrets: opts.secrets };
     let mut summary = RedactionSummary::new(opts.secrets);
 
-    let pa = one_session(a, "A", &io, opts.secrets, &mut summary)?;
-    let pb = b.map(|b| one_session(b, "B", &io, opts.secrets, &mut summary)).transpose()?;
+    let pa = one_session(a, "A", &io, opts.secrets, opts.sanitized, &mut summary)?;
+    let pb = b
+        .map(|b| one_session(b, "B", &io, opts.secrets, opts.sanitized, &mut summary))
+        .transpose()?;
 
     // The comparison reuses the two analyses: nothing is read twice.
     let cmp = pb.as_ref().map(|pb| {
@@ -430,7 +458,7 @@ mod tests {
     }
 
     fn opts() -> ReportOptions {
-        ReportOptions { secrets: SecretPolicy::Mask, notes: None }
+        ReportOptions { secrets: SecretPolicy::Mask, notes: None, sanitized: false }
     }
 
     #[test]
@@ -460,6 +488,7 @@ mod tests {
         let o = ReportOptions {
             secrets: SecretPolicy::Mask,
             notes: Some("see ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            sanitized: false,
         };
         let r = build_report(&a, Some(&b), &o)?;
         assert!(r.markdown.contains("Outcome changes"), "{}", r.markdown);
@@ -480,7 +509,7 @@ mod tests {
         let token = format!("ghp_{}", "a".repeat(36));
         let cmd = format!("echo {token}");
         let s = session(&[(1, &cmd), (1, &cmd)]);
-        let o = ReportOptions { secrets: SecretPolicy::Warn, notes: None };
+        let o = ReportOptions { secrets: SecretPolicy::Warn, notes: None, sanitized: false };
         let r = build_report(&s, None, &o)?;
         assert_eq!(r.json["policy"], "warn");
         assert!(r.markdown.contains(&token), "warn keeps the text: {}", r.markdown);

@@ -30,7 +30,10 @@ echo "synthesized $(du -h "$CAST" | cut -f1) cast: 9000 events + 60 resizes (~30
 
 HOME_ISOLATE=$(mktemp -d "$WORK/home-XXXXXX")
 export HOME="$HOME_ISOLATE"
-STORE="$HOME/.screendoc"
+# An inherited SCREENDOC_DATA_ROOT would move the CLI's store away from the
+# one this script inspects: pin both to the isolated directory.
+export SCREENDOC_DATA_ROOT="$HOME_ISOLATE/.screendoc"
+STORE="$SCREENDOC_DATA_ROOT"
 
 # --- import ---
 start=$EPOCHREALTIME
@@ -85,7 +88,8 @@ PY
   echo "$name: ${LAST_S}s  $((LAST_KB / 1024)) MB  (rc $rc)"
   # Commands with a "result" exit code (diff: 1 = differences) set
   # MEASURE_MAX_RC for that call.
-  [ "$rc" -le "${MEASURE_MAX_RC:-0}" ] || { echo "FAIL: $name exited $rc"; FAIL=1; }
+  { [ "$rc" -ge 0 ] && [ "$rc" -le "${MEASURE_MAX_RC:-0}" ]; } \
+    || { echo "FAIL: $name exited $rc"; FAIL=1; }
 }
 
 budget() { # budget NAME MAX_SECONDS MAX_RSS_KB
@@ -105,33 +109,63 @@ done
 COUNT=$(ls "$STORE/sessions" | wc -l | tr -d ' ')
 echo "store: $COUNT sessions"
 
-# One large journal: thousands of output records and hundreds of commands.
-"$BIN" record --size 100x30 bash -lc 'seq 1 20000; for i in $(seq 1 300); do echo cmd $i; done' \
-  >/dev/null 2>&1 || { echo "FAIL record big"; FAIL=1; }
+# One large journal: 20k command events, appended in the documented schema
+# and then validated *by the product*, so the fixture itself is checked.
+"$BIN" record --size 100x30 bash -lc 'seq 1 20000' >/dev/null 2>&1 \
+  || { echo "FAIL record big"; FAIL=1; }
 BIGID=$(ls -t "$STORE/sessions" | head -n1)
 OTHER=$(ls -t "$STORE/sessions" | sed -n 2p)
+python3 - "$STORE/sessions/$BIGID/events.jsonl" <<'PY'
+import json, sys
+path = sys.argv[1]
+last = 0
+with open(path) as f:
+    for line in f:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        last = max(last, ev.get("at_ms", 0))
+with open(path, "a") as f:
+    for i in range(20000):
+        f.write(json.dumps({
+            "e": "command", "at_ms": last + i * 5, "seq": 100000 + i,
+            "exit_code": 0 if i % 7 else 1, "command": f"step {i}",
+        }) + "\n")
+PY
 BIGSIZE=$(du -sh "$STORE/sessions/$BIGID" 2>/dev/null | cut -f1)
 echo "large session: $BIGID ($BIGSIZE)"
+if ! "$BIN" validate "$BIGID" >/dev/null 2>&1; then
+  echo "FAIL: the large fixture does not validate"; FAIL=1
+fi
+NCMDS=$("$BIN" insights "$BIGID" --json 2>/dev/null \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["total_commands"])' 2>/dev/null || echo 0)
+echo "large journal: $NCMDS commands"
+[ "${NCMDS:-0}" -ge 20000 ] || { echo "FAIL: the large fixture has only $NCMDS commands"; FAIL=1; }
 
 # Each workload separately. The list scan also serves browse pagination
 # (the browser's data path is sdoc-core's list_sessions over the same store).
 measure "list ($COUNT sessions, json)" "$BIN" list --json
-budget "list" 3 419430
+budget "list" 3 409600
 measure "search (all sessions)" "$BIN" search cmd
-budget "search" 5 419430
+budget "search" 5 409600
 measure "insights (large journal)" "$BIN" insights "$BIGID" --json
-budget "insights" 3 419430
-# An encrypted journal must not be faster by skipping decryption.
+budget "insights" 3 409600
+# An encrypted journal must not be faster by skipping decryption: 100
+# chapter events written through the encrypted writer.
 "$BIN" record --size 100x30 --encrypt bash -lc 'seq 1 5000' >/dev/null 2>&1 \
   || { echo "FAIL record encrypted"; FAIL=1; }
 ENCID=$(ls -t "$STORE/sessions" | head -n1)
+for i in $(seq 1 100); do
+  "$BIN" chapter "perf $i" --session "$ENCID" >/dev/null 2>&1 || true
+done
 measure "insights (encrypted journal)" "$BIN" insights "$ENCID" --json
-budget "insights (encrypted journal)" 3 419430
+budget "insights (encrypted journal)" 3 409600
 
 MEASURE_MAX_RC=1 # diff exits 1 when they differ: that is the result
-measure "diff (pair)" "$BIN" diff "$BIGID" "$OTHER" --json
+measure "diff (pair)" "$BIN" diff "$BIGID" "$OTHER" --output --json
 MEASURE_MAX_RC=0
-budget "diff" 5 419430
+budget "diff" 5 409600
 
 # The browser's data path (list_sessions, including the per-session tag
 # lookups) is measured over real HTTP, not only through `list`.
@@ -158,8 +192,8 @@ PY
   awk -v s="$BROWSE_S" 'BEGIN { exit !(s <= 3) }' ||
     { echo "FAIL: browse api took ${BROWSE_S}s > 3s"; FAIL=1; }
   if [ "$BROWSE_KB" -gt 0 ]; then
-    [ "$BROWSE_KB" -le 419430 ] ||
-      { echo "FAIL: browse api peak RSS ${BROWSE_KB}KB > 419430KB"; FAIL=1; }
+    [ "$BROWSE_KB" -le 409600 ] ||
+      { echo "FAIL: browse api peak RSS ${BROWSE_KB}KB > 409600KB"; FAIL=1; }
   fi
 else
   echo "FAIL: the browse server did not start"
@@ -170,7 +204,7 @@ wait "$BPID" 2>/dev/null || true
 
 # --- budgets (loose, measured baselines; see docs/release-validation.md) ---
 if [ -n "${RSS:-}" ]; then
-  [ "$RSS" -gt 419430 ] && { echo "FAIL: peak RSS ${RSS}KB > 419430KB (400MB)"; FAIL=1; }
+  [ "$RSS" -gt 409600 ] && { echo "FAIL: peak RSS ${RSS}KB > 409600KB (400MB)"; FAIL=1; }
 fi
 rm -rf "$WORK"
 [ $FAIL -eq 0 ] && echo "perf: within budget"

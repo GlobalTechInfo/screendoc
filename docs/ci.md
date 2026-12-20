@@ -52,7 +52,8 @@ Machine-readable output: `list --json`, `status --json`, `search --json`,
 `share --json`, `export --json`, `recover --json`, `inspect --json`,
 `import --json`, `prune --json`, and `view list/show --json`. The insights,
 report and share schemas carry a `schema` field; they are versioned and
-additive.
+additive. `share --json` prints paths and counts (no `schema` field); the
+manifest it names carries `screendoc-share-manifest-v1`.
 
 ## GitHub Actions
 

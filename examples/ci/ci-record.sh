@@ -90,14 +90,22 @@ echo "summary: $out/summary.json"
 
 # The Safe Share copy: the only output a workflow may upload (the logs and
 # the report may carry recorded text; the bundle is redacted and verified).
+# Bundles are staged outside the upload directory and moved in only after
+# screendoc share succeeds, so a failed share is never uploaded.
 if [ "$share" = 1 ] && [ ${#ids[@]} -gt 0 ]; then
   mkdir -p "$out/share"
+  stage="$out/.share-stage"
+  rm -rf "$stage"
+  mkdir -p "$stage"
   for id in "${ids[@]}"; do
-    screendoc share "$id" --out "$out/share" --yes >> "$out/share.err" 2>&1 || {
+    if screendoc share "$id" --out "$stage" --yes >> "$out/share.err" 2>&1; then
+      mv "$stage/screendoc-share-$id" "$out/share/"
+    else
       echo "share failed for $id (see $out/share.err)" >&2
       failed=1
-    }
+    fi
   done
+  rm -rf "$stage"
   echo "share:   $out/share  (upload only this directory)"
 fi
 if [ "$failed" -ne 0 ]; then
