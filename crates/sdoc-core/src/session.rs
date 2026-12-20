@@ -322,7 +322,12 @@ impl Session {
     /// lazily at the first content read, so listing and management work
     /// without key material.
     pub fn open(id: &str) -> Result<Self> {
-        Self::validate_id(id)?;
+        // An invalid id can never name a session. Reported as "not found"
+        // (the public error enum stays exhaustive-match compatible) and
+        // never echoed by the HTTP layer.
+        if Self::validate_id(id).is_err() {
+            return Err(CoreError::SessionNotFound(id.to_string()));
+        }
         let dir = sessions_dir().join(id);
         // symlink_metadata: a symlinked session entry must not redirect
         // reads, cleanup or rewrites into an unrelated directory.
@@ -394,7 +399,7 @@ impl Session {
             || id.contains('\\')
             || id.contains('\0')
         {
-            return Err(CoreError::InvalidId(id.to_string()));
+            return Err(CoreError::Other(format!("invalid session id `{id}`")));
         }
         Ok(())
     }
@@ -1302,6 +1307,7 @@ impl Session {
     /// files are deleted; the lock file itself is removed after release
     /// (Windows cannot delete an open file).
     pub fn remove(&self) -> Result<()> {
+        let lock = self.dir.join(".session.lock");
         with_session_lock(&self.dir, || {
             for entry in fs::read_dir(&self.dir)? {
                 let entry = entry?;
@@ -1309,15 +1315,30 @@ impl Session {
                     continue;
                 }
                 let path = entry.path();
-                if entry.file_type()?.is_dir() {
+                let ft = entry.file_type()?;
+                if ft.is_dir() {
                     fs::remove_dir_all(&path)?;
+                } else if ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                    // A directory symlink or junction is a link: remove the
+                    // link itself (Windows refuses remove_file for it).
+                    #[cfg(windows)]
+                    fs::remove_dir(&path)?;
+                    #[cfg(not(windows))]
+                    fs::remove_file(&path)?;
                 } else {
                     fs::remove_file(&path)?;
                 }
             }
+            // Unix can unlink the lock and the directory while still holding
+            // the lock: a queued writer then has no path to reopen and fails
+            // cleanly, instead of racing a half-deleted session.
+            #[cfg(unix)]
+            {
+                fs::remove_file(&lock)?;
+                fs::remove_dir(&self.dir)?;
+            }
             Ok(())
         })?;
-        let lock = self.dir.join(".session.lock");
         match fs::remove_file(&lock) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1346,14 +1367,22 @@ impl Session {
             }
             Ok(())
         };
+        // One rename at a time per process, so holding two gates below can
+        // never deadlock (a writer holds exactly one).
+        static RENAME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _only_rename = RENAME.lock().unwrap_or_else(|e| e.into_inner());
         // Serialize with writers: no append may be in flight when the
         // directory changes name.
         #[cfg(unix)]
         with_session_lock(&self.dir, || {
             check()?;
+            // A same-process writer opening the new id takes a different
+            // gate: hold it until the name is settled.
+            let new_gate = process_gate(&new_dir);
+            let _new_gate = new_gate.lock().unwrap_or_else(|e| e.into_inner());
             // Read the metadata *before* the move: the old path is gone.
             let mut meta = self.read_meta()?;
-            fs::rename(&self.dir, &new_dir)?;
+            sdoc_winacl::rename_noreplace(&self.dir, &new_dir)?;
             meta.id = new_id.to_string();
             Self::save_meta_in(&new_dir, &meta)
         })?;
@@ -1364,8 +1393,12 @@ impl Session {
         #[cfg(not(unix))]
         {
             with_session_lock(&self.dir, check)?;
+            let new_gate = process_gate(&new_dir);
+            let _new_gate = new_gate.lock().unwrap_or_else(|e| e.into_inner());
+            // Re-check under the destination gate: nothing may appear now.
+            check()?;
             let mut meta = self.read_meta()?;
-            fs::rename(&self.dir, &new_dir)?;
+            sdoc_winacl::rename_noreplace(&self.dir, &new_dir)?;
             meta.id = new_id.to_string();
             Self::save_meta_in(&new_dir, &meta)?;
         }
@@ -1671,90 +1704,87 @@ pub(crate) fn with_session_lock_timeout<T>(
         }
         fs::remove_dir_all(&path)?;
     }
-    // Whether the file predates us: an *empty* file we just created is ours,
-    // an empty one that already existed may be an older writer mid-create.
-    let preexisting = fs::symlink_metadata(&path).is_ok();
-    let file = open_lock_file(&path)?;
+    let (file, created) = open_lock_file(&path)?;
 
-    // Mixed-version guard: a lock file without our marker may belong to a
-    // v0.5.2-or-older process (its lock was the file's *existence*, and it
-    // removed it on release). Age alone never proves it gone:
-    //   - fresh (or an unreadable/odd timestamp): refuse;
-    //   - its holder pid is still alive: refuse, however old;
-    //   - no pid can be read: refuse (liveness unknown), with a procedure;
-    //   - an old file whose holder pid is provably gone: reclaim.
-    if let Ok(content) = fs::read_to_string(&path) {
-        let mut content = content.trim().to_string();
-        if content.is_empty() && preexisting {
-            // A writer truncates the file just before rewriting its marker
-            // (and an older writer creates it before writing its token):
-            // give it a moment to finish instead of refusing mid-write.
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                if let Ok(c) = fs::read_to_string(&path)
-                    && !c.trim().is_empty()
-                {
-                    content = c.trim().to_string();
-                    break;
+    // Mixed-version guard (policy: docs/release-validation.md). A lock file
+    // without our marker may belong to a v0.5.2-or-older process, whose
+    // lock was the file's *existence*. Its content is judged, never skipped:
+    //   - fresh, holder alive, or holder unidentifiable: refuse;
+    //   - aged and holder provably gone: reclaim.
+    // An empty file is resolved first: it is either our own writer between
+    // truncate and rewrite, or an abandoned file.
+    let mut held: Option<sdoc_winacl::FileLock> = None;
+    if !created {
+        let mut content = lock_text(&path);
+        if !content.starts_with(LOCK_MARKER) {
+            if content.is_empty() {
+                // A writer truncates before rewriting its marker: wait.
+                content = wait_for_lock_text(&path, 200);
+            }
+            if content.is_empty() {
+                // No OS holder (Some): a live legacy writer would have
+                // written its token by now, so look once more and then take
+                // the file. With an OS holder (None) the file is our own
+                // generation mid-write: the wait loop below handles it.
+                if let Some(l) = sdoc_winacl::try_lock(&file)? {
+                    content = wait_for_lock_text(&path, 100);
+                    if content.is_empty() {
+                        held = Some(l);
+                    }
                 }
             }
-        }
-        let content = content.as_str();
-        let fresh = fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .map(|t| t.elapsed().map(|d| d.as_secs() < STALE_LOCK_SECS).unwrap_or(true))
-            .unwrap_or(true);
-        if content.is_empty() && !preexisting {
-            // We created it a moment ago; the marker follows the lock.
-        } else if !content.starts_with(LOCK_MARKER) {
-            let holder = legacy_lock_pid(content);
-            let alive = holder.is_some_and(sdoc_winacl::process_alive);
-            let refuse = fresh || alive || holder.is_none();
-            if refuse {
-                let why = if let Some(pid) = holder.filter(|p| sdoc_winacl::process_alive(*p)) {
-                    format!("an older screendoc process (pid {pid}) still holds it")
-                } else if fresh {
-                    "an older screendoc may still be writing to it".to_string()
-                } else {
-                    "the holder cannot be identified (no pid in the lock file)".to_string()
-                };
-                return Err(CoreError::Other(format!(
-                    "session {}: mixed-version lock: {why}. Stop every screendoc process, then \
-                     retry; if none is running, remove {} and retry (see \
-                     docs/troubleshooting.md, \"mixed-version lock\")",
-                    dir.display(),
-                    path.display()
-                )));
+            if !content.is_empty() && !content.starts_with(LOCK_MARKER) {
+                let holder = legacy_lock_pid(&content);
+                let alive = holder.is_some_and(sdoc_winacl::process_alive);
+                if lock_is_fresh(&path) || alive || holder.is_none() {
+                    let why = if let Some(pid) = holder.filter(|p| sdoc_winacl::process_alive(*p)) {
+                        format!("an older screendoc process (pid {pid}) still holds it")
+                    } else if lock_is_fresh(&path) {
+                        "an older screendoc may still be writing to it".to_string()
+                    } else {
+                        "the holder cannot be identified (no pid in the lock file)".to_string()
+                    };
+                    return Err(CoreError::Other(format!(
+                        "session {}: mixed-version lock: {why}. Stop every screendoc process, \
+                         then retry; if none is running, remove {} and retry (see \
+                         docs/troubleshooting.md, \"mixed-version lock\")",
+                        dir.display(),
+                        path.display()
+                    )));
+                }
             }
         }
     }
 
-    let lock = loop {
-        match sdoc_winacl::try_lock(&file) {
-            // An OS failure (e.g. an advisory lock unsupported on this
-            // filesystem) is not "busy" and must not be retried into the
-            // timeout.
-            Ok(Some(lock)) => break lock,
-            Ok(None) => {
-                if std::time::Instant::now() > deadline {
-                    return Err(CoreError::Other(format!(
-                        "session {} is locked by another screendoc process; waited {:?} without \
+    let lock = match held {
+        Some(l) => l,
+        None => loop {
+            match sdoc_winacl::try_lock(&file) {
+                // An OS failure (e.g. an advisory lock unsupported on this
+                // filesystem) is not "busy" and must not be retried into the
+                // timeout.
+                Ok(Some(lock)) => break lock,
+                Ok(None) => {
+                    if std::time::Instant::now() > deadline {
+                        return Err(CoreError::Other(format!(
+                            "session {} is locked by another screendoc process; waited {:?} without \
                          acquiring it — retry in a moment (the other process is still writing, \
                          or the store is in use by an older screendoc version)",
-                        dir.display(),
-                        wait
+                            dir.display(),
+                            wait
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => {
+                    return Err(CoreError::Other(format!(
+                        "advisory locking failed for session {dir}: {e} — this filesystem may not \
+                     support it; see `screendoc doctor`",
+                        dir = dir.display()
                     )));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(e) => {
-                return Err(CoreError::Other(format!(
-                    "advisory locking failed for session {dir}: {e} — this filesystem may not \
-                     support it; see `screendoc doctor`",
-                    dir = dir.display()
-                )));
-            }
-        }
+        },
     };
     // Our marker tells a future (or older) reader who holds the lock. A
     // failed write must not leave a partial marker behind (the next
@@ -1776,32 +1806,60 @@ pub(crate) fn with_session_lock_timeout<T>(
     f()
 }
 
-/// Open (creating if needed) a lock file for reading and writing, never
-/// through a symlink: a planted link would make the marker write clobber
-/// its target.
-fn open_lock_file(path: &Path) -> Result<fs::File> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(CoreError::Other(format!(
-            "refusing to use {}: it is a symlink, not a lock file",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?
+/// Open a lock file for reading and writing, never through a symlink (a
+/// planted link would make the marker write clobber its target). Returns
+/// whether this call created it, decided atomically by exclusive creation:
+/// a legacy writer creating it at the same instant cannot be missed.
+fn open_lock_file(path: &Path) -> Result<(fs::File, bool)> {
+    let opts = || {
+        let mut o = fs::OpenOptions::new();
+        o.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        o
     };
-    #[cfg(not(unix))]
-    let file =
-        fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
-    Ok(file)
+    match opts().create_new(true).open(path) {
+        Ok(f) => Ok((f, true)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(CoreError::Other(format!(
+                    "refusing to use {}: it is a symlink, not a lock file",
+                    path.display()
+                )));
+            }
+            Ok((opts().truncate(false).open(path)?, false))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The lock file's text; never fails (unreadable bytes are replaced, so the
+/// guard still sees something rather than skipping the file).
+fn lock_text(path: &Path) -> String {
+    fs::read(path).map(|b| String::from_utf8_lossy(&b).trim().to_string()).unwrap_or_default()
+}
+
+/// Re-read the lock text until it is non-empty or `ms` elapse.
+fn wait_for_lock_text(path: &Path, ms: u64) -> String {
+    let start = std::time::Instant::now();
+    let mut content = lock_text(path);
+    while content.is_empty() && start.elapsed().as_millis() < u128::from(ms) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        content = lock_text(path);
+    }
+    content
+}
+
+/// Whether the lock file is inside the stale window (an unreadable or odd
+/// timestamp counts as fresh: fail closed).
+fn lock_is_fresh(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map(|d| d.as_secs() < STALE_LOCK_SECS).unwrap_or(true))
+        .unwrap_or(true)
 }
 
 /// Replace `path` with `contents`, owner-only, atomically and never
@@ -1892,7 +1950,13 @@ pub const STALE_LOCK_SECS: u64 = 300;
 /// v0.5.2 wrote `pid-ms-thread-id`; anything else is unparseable and the
 /// caller must treat liveness as unknown (fail closed).
 fn legacy_lock_pid(content: &str) -> Option<u32> {
-    content.split('-').next()?.trim().parse::<u32>().ok().filter(|p| *p > 0)
+    // v0.5.2 wrote `pid-ms-thread`: require that whole shape, so arbitrary
+    // text starting with a number is not mistaken for a dead holder.
+    let mut parts = content.split('-');
+    let pid = parts.next()?.trim().parse::<u32>().ok().filter(|p| *p > 0)?;
+    let _ms = parts.next()?.trim().parse::<u64>().ok()?;
+    parts.next()?;
+    Some(pid)
 }
 
 /// A session whose `.session.lock` carries content from a *foreign* lock
@@ -1961,7 +2025,7 @@ pub fn lock_selftest() -> Result<()> {
         Err(e) => return Err(e.into()),
     }
     let probe = root.join(".lock-selftest");
-    let file = open_lock_file(&probe)?;
+    let (file, _created) = open_lock_file(&probe)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2981,17 +3045,31 @@ mod tests {
 
     #[test]
     fn an_unidentifiable_lock_is_refused() -> Result<()> {
-        for content in ["", "not-a-pid-x"] {
-            let s = Session::create(&test_meta())?;
-            let lock = s.dir().join(".session.lock");
-            fs::write(&lock, content)?;
-            age_file(&lock, STALE_LOCK_SECS + 60)?;
-            let err = with_session_lock(s.dir(), || Ok(()))
-                .expect_err("liveness cannot be proven, so never reclaim by age");
-            assert!(err.to_string().contains("cannot be identified"), "{content:?}: {err}");
-            fs::remove_file(&lock)?;
-            s.remove()?;
-        }
+        let s = Session::create(&test_meta())?;
+        let lock = s.dir().join(".session.lock");
+        // Content that is not a legacy token names no holder: age never
+        // proves it gone.
+        fs::write(&lock, "not-a-pid-x")?;
+        age_file(&lock, STALE_LOCK_SECS + 60)?;
+        let err = with_session_lock(s.dir(), || Ok(()))
+            .expect_err("liveness cannot be proven, so never reclaim by age");
+        assert!(err.to_string().contains("cannot be identified"), "{err}");
+        fs::remove_file(&lock)?;
+        s.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_abandoned_empty_lock_is_taken() -> Result<()> {
+        let s = Session::create(&test_meta())?;
+        let lock = s.dir().join(".session.lock");
+        // No holder token ever appears and nobody holds the OS lock:
+        // the file was abandoned (create without write), so it is taken.
+        fs::write(&lock, "")?;
+        age_file(&lock, STALE_LOCK_SECS + 60)?;
+        with_session_lock(s.dir(), || Ok(())).expect("an abandoned empty file is recoverable");
+        assert!(fs::read_to_string(&lock)?.starts_with(LOCK_MARKER));
+        s.remove()?;
         Ok(())
     }
 
@@ -3063,6 +3141,43 @@ mod tests {
         crate::redact::redact_session_rules(&sess, &crate::redact::secret_rules())?;
         s.remove()?;
         Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn remove_keeps_a_symlinked_directorys_target() -> Result<()> {
+        let s = Session::create(&test_meta())?;
+        // The target lives *outside* the session: only the link may go.
+        let outside = tempfile::TempDir::new()?;
+        fs::write(outside.path().join("precious"), b"x")?;
+        std::os::unix::fs::symlink(outside.path(), s.dir().join("link"))?;
+        s.remove()?;
+        assert!(outside.path().join("precious").exists(), "remove must not follow the link");
+        Ok(())
+    }
+
+    #[test]
+    fn rename_never_replaces_an_existing_session() -> Result<()> {
+        let a = Session::create(&test_meta())?;
+        let b = Session::create(&test_meta())?;
+        let err = a.rename(b.id()).expect_err("the destination exists");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        // Both are intact.
+        assert!(Session::open(a.id()).is_ok());
+        assert!(Session::open(b.id()).is_ok());
+        a.remove()?;
+        b.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_invalid_id_is_reported_as_not_found() {
+        for id in ["../x", "a/b", "", "."] {
+            match Session::open(id) {
+                Err(CoreError::SessionNotFound(_)) => {}
+                other => panic!("{id:?}: expected SessionNotFound, got {other:?}"),
+            }
+        }
     }
 
     #[test]

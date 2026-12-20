@@ -308,8 +308,6 @@ async fn player_meta(Path(id): Path<String>) -> Response {
 fn session_error_response(id: &str, e: &CoreError) -> Response {
     match e {
         CoreError::SessionNotFound(_) => StatusCode::NOT_FOUND.into_response(),
-        // A rejected id is a client error, and its text is never echoed.
-        CoreError::InvalidId(_) => bad_request("invalid session id".to_string()),
         other => internal(&format!("{id}: {other}")),
     }
 }
