@@ -1322,11 +1322,11 @@ impl Session {
                     // A directory symlink or junction is a link: remove the
                     // link itself (Windows refuses remove_file for it).
                     #[cfg(windows)]
-                    fs::remove_dir(&path)?;
+                    remove_dir_retrying(&path)?;
                     #[cfg(not(windows))]
-                    fs::remove_file(&path)?;
+                    remove_file_retrying(&path)?;
                 } else {
-                    fs::remove_file(&path)?;
+                    remove_file_retrying(&path)?;
                 }
             }
             // Unix can unlink the lock and the directory while still holding
@@ -1339,16 +1339,8 @@ impl Session {
             }
             Ok(())
         })?;
-        match fs::remove_file(&lock) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        match fs::remove_dir(&self.dir) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        remove_file_retrying(&lock)?;
+        remove_dir_retrying(&self.dir)
     }
 
     /// Rename the session directory to `new_id`, updating the metadata id
@@ -1944,6 +1936,50 @@ pub fn cleanup_stale_temp(dir: &Path) {
 /// reclaimable. A live holder that is *slow* (a huge append) still keeps
 /// the lock — five minutes is far longer than any single operation.
 pub const STALE_LOCK_SECS: u64 = 300;
+
+/// A Windows sharing violation (`ERROR_SHARING_VIOLATION`/`_LOCK_VIOLATION`):
+/// another handle - an antivirus scanner or indexer on a fresh file, or a
+/// process we failed to serialize with - still has it open. On other
+/// platforms these numbers mean something else (EPIPE, EDOM), so never
+/// retry there.
+fn is_sharing_violation(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32) | Some(33))
+}
+
+/// Remove a file, retrying a transient Windows sharing violation for a
+/// bounded time; a handle that stays open still surfaces the error.
+fn remove_file_retrying(path: &Path) -> Result<()> {
+    let mut last: Option<std::io::Error> = None;
+    for _ in 0..20 {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_sharing_violation(&e) => {
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last.expect("a sharing violation was recorded").into())
+}
+
+/// [`remove_file_retrying`] for a directory.
+fn remove_dir_retrying(path: &Path) -> Result<()> {
+    let mut last: Option<std::io::Error> = None;
+    for _ in 0..20 {
+        match fs::remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_sharing_violation(&e) => {
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last.expect("a sharing violation was recorded").into())
+}
 
 /// The holder pid recorded by a legacy (pre-marker) lock file, if any.
 ///
