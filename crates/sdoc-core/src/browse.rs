@@ -158,7 +158,9 @@ pub fn list_sessions(opts: &ListOptions) -> Result<ListPage> {
     if !opts.tags.is_empty() {
         let want =
             opts.tags.iter().map(|t| crate::tags::normalize_tag(t)).collect::<Result<Vec<_>>>()?;
-        rows.retain(|s| want.iter().all(|t| s.tags.contains(t)));
+        // A row whose tags could not be read is kept: it cannot be proven
+        // not to match, and it must stay visible with its warning.
+        rows.retain(|s| s.tags_error.is_some() || want.iter().all(|t| s.tags.contains(t)));
     }
     if let Some(f) = opts.from_unix_ms {
         rows.retain(|s| s.started_unix_ms >= f);

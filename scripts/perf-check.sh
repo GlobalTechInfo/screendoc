@@ -181,11 +181,15 @@ if [ -n "$BURL" ]; then
   BROWSE_S=$(python3 - "$BURL" <<'PY'
 import sys, time, urllib.request
 t = time.monotonic()
-with urllib.request.urlopen(sys.argv[1] + "/api/sessions?page_size=50") as r:
-    r.read()
+try:
+    with urllib.request.urlopen(sys.argv[1] + "/api/sessions?page_size=50", timeout=10) as r:
+        r.read()
+except Exception as e:  # a failed request is a failed check
+    print(e, file=sys.stderr)
+    raise SystemExit(1)
 print(f"{time.monotonic() - t:.2f}")
 PY
-)
+) || { echo "FAIL: the browse request failed"; FAIL=1; BROWSE_S=0; }
   # Peak RSS of the server itself (Linux; other hosts skip that check).
   BROWSE_KB=$(awk '/VmHWM/{print $2}' "/proc/$BPID/status" 2>/dev/null || echo 0)
   echo "browse api (page): ${BROWSE_S}s  $((BROWSE_KB / 1024)) MB"

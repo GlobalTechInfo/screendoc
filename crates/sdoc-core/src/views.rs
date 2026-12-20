@@ -106,7 +106,7 @@ impl View {
         q_ok && self.status.is_none_or(|st| s.state == st)
             && self.mode.is_none_or(|m| s.mode == m)
             && self.encrypted.is_none_or(|e| s.encrypted == e)
-            && self.tags.iter().all(|t| s.tags.contains(t))
+            && (s.tags_error.is_some() || self.tags.iter().all(|t| s.tags.contains(t)))
             && self.from_unix_ms.is_none_or(|f| s.started_unix_ms >= f)
             && self.to_unix_ms.is_none_or(|t| s.started_unix_ms <= t)
     }

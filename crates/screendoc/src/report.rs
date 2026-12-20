@@ -164,6 +164,8 @@ fn one_session(
         let meta = s.read_meta()?;
         let chs = chapters(s)?;
         let (digs, digest_errors) = digests(s.dir());
+        // The error text names the artifact: mask it like the inventory.
+        let digest_errors: Vec<String> = digest_errors.iter().map(|e| mask(e, summary)).collect();
         let arts = artifacts(s.dir());
 
         // A sanitized report carries no private context at all (the same

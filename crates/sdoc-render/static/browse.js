@@ -318,12 +318,20 @@ async function loadViews() {
     if (!res.ok) return;
     const listed = await res.json();
     const views = listed.views || [];
-    for (const p of listed.problems || []) console.warn("unreadable view: " + p);
+    const problems = listed.problems || [];
     const sel = $("view");
     for (const v of views) {
       const o = document.createElement("option");
       o.value = v.name;
       o.textContent = v.name;
+      sel.appendChild(o);
+    }
+    // A damaged view is visible, not just logged: it is not silently gone.
+    for (const p of problems) {
+      const o = document.createElement("option");
+      o.disabled = true;
+      o.textContent = "⚠ " + p.split(":")[0].replace(/\.json$/, "");
+      o.title = p;
       sel.appendChild(o);
     }
     sel.addEventListener("change", () => {
@@ -333,7 +341,14 @@ async function loadViews() {
     });
     const wanted = new URLSearchParams(location.search).get("view");
     const v = wanted && views.find((x) => x.name === wanted);
-    if (v) { sel.value = wanted; applyView(v); }
+    if (v) {
+      sel.value = wanted;
+      applyView(v);
+    } else if (wanted && problems.some((p) => p.startsWith(wanted + ".json"))) {
+      // Its filters were NOT applied: say so instead of showing the
+      // ordinary listing as if the view had matched nothing.
+      $("count").textContent = "view “" + wanted + "” could not be loaded (see the ⚠ entry)";
+    }
   } catch (_) {
     // The views are optional: the plain filters keep working.
   }

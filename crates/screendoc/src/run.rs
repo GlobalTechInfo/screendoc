@@ -2572,7 +2572,14 @@ fn report_inner(
         let shared = crate::report::build_report(
             &a,
             bb.as_ref(),
-            &crate::report::ReportOptions { secrets: policy, notes, sanitized: true },
+            &crate::report::ReportOptions {
+                // Safe Share mandates masking, applied before serialization:
+                // masking the encoded JSON text can miss a value that the
+                // encoding itself splits (a newline becomes `\n`).
+                secrets: sdoc_core::redact::SecretPolicy::Mask,
+                notes,
+                sanitized: true,
+            },
         )?;
         let body = if json { serde_json::to_string_pretty(&shared.json)? } else { shared.markdown };
         let bundle = sdoc_core::share::prepare_share(id, dir, &sdoc_core::redact::secret_rules())?;
@@ -2588,11 +2595,15 @@ fn report_inner(
         std::fs::create_dir_all(&exp)?;
         let name = if json { "report.json" } else { "report.md" };
         // The bundle's inspection covered the staged session, not this
-        // generated file: apply the same secret policy to it before it
-        // joins the manifest.
-        let (safe_body, _) =
-            sdoc_core::redact::mask_rules(&body, &sdoc_core::redact::secret_rules());
-        std::fs::write(exp.join(name), &safe_body)?;
+        // generated file. It was built with the mandatory masking policy
+        // *before* serialization (masking the encoded JSON text could both
+        // miss a secret and corrupt the syntax), so verify the result
+        // parses rather than re-masking it.
+        if json {
+            serde_json::from_str::<serde_json::Value>(&body)
+                .context("the shared report is not valid JSON")?;
+        }
+        std::fs::write(exp.join(name), &body)?;
         let exports = vec![format!("exports/{name}")];
         let manifest = bundle.manifest(&exports);
         let mpath = write_share_manifest(&bundle, &manifest)?;

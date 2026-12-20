@@ -99,7 +99,10 @@ if [ "$share" = 1 ] && [ ${#ids[@]} -gt 0 ]; then
   mkdir -p "$stage"
   for id in "${ids[@]}"; do
     if screendoc share "$id" --out "$stage" --yes >> "$out/share.err" 2>&1; then
-      mv "$stage/screendoc-share-$id" "$out/share/"
+      mv "$stage/screendoc-share-$id" "$out/share/" || {
+        echo "could not move the share bundle for $id into $out/share" >&2
+        failed=1
+      }
     else
       echo "share failed for $id (see $out/share.err)" >&2
       failed=1
