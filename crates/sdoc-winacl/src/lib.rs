@@ -51,9 +51,12 @@ mod rename_imp {
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
         };
         let (a, b) = (c(from)?, c(to)?);
+        // The syscall directly: musl's static lib does not export the
+        // renameat2 wrapper symbol (the syscall number is universal).
         // SAFETY: both paths are valid NUL-terminated strings for the call.
         let rc = unsafe {
-            libc::renameat2(
+            libc::syscall(
+                libc::SYS_renameat2,
                 libc::AT_FDCWD,
                 a.as_ptr(),
                 libc::AT_FDCWD,
@@ -61,7 +64,22 @@ mod rename_imp {
                 libc::RENAME_NOREPLACE,
             )
         };
-        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        if rc == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        // An old kernel, or a filesystem without RENAME_NOREPLACE: fall
+        // back to check-then-rename (best effort, documented).
+        if matches!(
+            e.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+        ) {
+            if to.exists() {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+            }
+            return std::fs::rename(from, to);
+        }
+        Err(e)
     }
 }
 
