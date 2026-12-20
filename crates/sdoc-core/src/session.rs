@@ -1345,6 +1345,9 @@ impl Session {
 
     /// Rename the session directory to `new_id`, updating the metadata id
     /// and the active pointer when it points at this session.
+    ///
+    /// The move never replaces an existing entry, and it refuses rather
+    /// than guess when the platform has no atomic no-replace rename.
     pub fn rename(&self, new_id: &str) -> Result<Self> {
         Self::validate_id(new_id)?;
         if new_id == self.id {
