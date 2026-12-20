@@ -74,6 +74,7 @@ impl ShareBundle {
             "included": self.included,
             "excluded": [
                 "the encryption key (never included)",
+                "the encryption marker: an encrypted source is staged decrypted",
                 "frames/ (derived images; redaction deletes them)",
                 "tags.json (user labels; they can disclose project or incident context)",
                 "recovery backups and redaction journals",
@@ -106,7 +107,6 @@ fn share_artifacts() -> &'static [(&'static str, bool)] {
         ("raw.bin", false),
         ("hook.rc", false),
         ("hook.cmd", false),
-        (crate::encryption::ENCRYPTED_SIDECAR, false),
     ]
 }
 
@@ -174,7 +174,21 @@ pub fn prepare_share(id: &str, out_dir: &Path, rules: &[CompiledRule]) -> Result
                 return Err(CoreError::Other(format!("session {id}: cannot read {name}: {e}")));
             }
         }
-        let bytes = fs::read(&from)?;
+        // An encrypted session is staged *decrypted* (through the session
+        // API): the shared copy must be readable by its recipient, and the
+        // key itself is never included.
+        let bytes = if src.is_encrypted() {
+            match *name {
+                "meta.json" => serde_json::to_vec_pretty(&src.read_meta()?)?,
+                "events.jsonl" => src.read_events_text()?.into_bytes(),
+                "markers.jsonl" => src.read_markers_text()?.into_bytes(),
+                "raw.cast" => src.read_cast_text()?.into_bytes(),
+                // hook.rc/hook.cmd are scripts, never encrypted.
+                _ => fs::read(&from)?,
+            }
+        } else {
+            fs::read(&from)?
+        };
         let mut h = Sha256::new();
         h.update(&bytes);
         digests.insert((*name).to_string(), format!("{:x}", h.finalize()));
