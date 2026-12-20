@@ -2422,6 +2422,25 @@ fn insights_guided_render_and_share_roundtrip() {
         std::fs::read_to_string(&rep).expect("report written").contains("# Investigation report")
     );
     let _ = std::fs::remove_file(&rep);
+    // Safe Share of an *encrypted* session: the shared copy is staged
+    // decrypted (the recipient has no key), and the marker is not shared.
+    let es =
+        run_and_capture(&["screendoc", "record", "--encrypt", "--size", "30x4", "echo", "enc"]);
+    let eid = es.id().to_string();
+    let eshare = std::env::temp_dir().join(format!("enshare-{}-{eid}", std::process::id()));
+    assert_eq!(
+        run_cli(&["screendoc", "share", &eid, "--out", eshare.to_str().unwrap(), "--yes"]),
+        0
+    );
+    let staged = eshare.join(format!("screendoc-share-{eid}")).join("session");
+    let cast = std::fs::read_to_string(staged.join("raw.cast")).expect("staged cast");
+    assert!(!cast.starts_with("SDOC2ENC"), "the shared copy must be readable without the key");
+    assert!(
+        !staged.join("encrypted").exists(),
+        "the encryption marker is never shared (the copy is plaintext)"
+    );
+    let _ = std::fs::remove_dir_all(&eshare);
+
     let rep_share =
         std::env::temp_dir().join(format!("report-share-{}-{id_a}", std::process::id()));
     assert_eq!(run_cli(&["screendoc", "report", &id_a, "--share", rep_share.to_str().unwrap()]), 0);

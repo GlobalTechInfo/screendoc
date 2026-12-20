@@ -4,6 +4,49 @@ All notable changes to this project are documented in this file, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-20
+
+### Added
+
+- `screendoc tag`: add/remove/replace/clear user tags on a session, and
+  `list --tag` to filter by them. Tags live in the session's own
+  `tags.json` (the event log and `meta.json` are never rewritten, so older
+  versions keep working); they are normalized, bounded (32 tags of 64
+  characters, `[a-z0-9._:-]`), shown and filtered in the browser, and
+  never copied into Safe Share bundles.
+- `screendoc view`: save/list/show/delete reusable filter views (query,
+  tags, status, mode, encryption, sort, date range), one file per view
+  under the store root; browse reads them with `?view=<name>` (read-only).
+- `screendoc report`: a deterministic, masked investigation report for one
+  session or a pair (Markdown or the stable `screendoc-report-v1` JSON),
+  with optional notes, artifact digests and `--share` publication through
+  Safe Share (the shared report is rebuilt sanitized and masked before
+  serialization).
+- Browse: tag badges and filter, saved-view selection, date-range
+  filters, and a visible warning for damaged tag/view files.
+- `ci-record.sh --share` publishes only Safe Share bundles (staged outside
+  the upload directory), with a self-test run in CI.
+- `scripts/perf-check.sh` measures large-store workloads (many sessions, a
+  validated 20k-command journal, an encrypted journal) and the browser's
+  HTTP data path, with wall-time and peak-RSS budgets from recorded
+  baselines.
+- `docs/architecture.md` records the v0.7 capability audit.
+
+### Fixed
+
+- `report` maps errors to its documented exit status (2), and `--json`
+  keeps stdout a single JSON document.
+- `rm`/`rename` serialize with a running writer (they take the session
+  lock; a rename never replaces an existing session).
+- A torn cast can no longer be exported by Safe Share, and the browser
+  answers invalid ids/tags with 400s instead of 500s.
+
+### Changed
+
+- The mixed-version lock guard is liveness-aware: a foreign lock is
+  refused while fresh, while its holder is alive, or when no holder can be
+  identified, and reclaimed only when aged and provably dead.
+
 ## [0.6.1] - 2026-12-19
 
 ### Security
